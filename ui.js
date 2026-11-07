@@ -1,0 +1,373 @@
+'use strict';
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const PAGE = document.body.dataset.page || 'home';
+const MODES = ['auto','approve','deny'];
+const STATUSES = ['all','done','pending','running','blocked','denied','expired','cancelled','paused'];
+const TONE = {done:'ok', allowed:'ok', pending:'warn', running:'warn', blocked:'bad', denied:'bad', expired:'bad', paused:'bad'};
+const LIMIT = 50;
+let state = null, skew = 0, policyDirty = false, authed = false;
+let lastPendKey = '', lastHistKey = '', lastPolKey = '', lastCliKey = '';
+const openOut = new Map();  // request id -> loaded request; survives the 3 s refresh
+const stdinCache = new Map();  // request id -> stdin text of a pending card
+const calls = {q: '', status: 'all', repo: '', offset: 0, total: 0, rows: [], loaded: false};
+
+/* shared chrome: header, login/setup forms, toast */
+const cur = p => PAGE === p ? ' aria-current="page"' : '';
+document.body.insertAdjacentHTML('afterbegin', `
+<header class="top" id="top">
+  <div class="wrap bar">
+    <a class="brand" href="/">ghgate</a>
+    <nav class="nav"><a href="/"${cur('home')}>Home</a><a href="/calls"${cur('calls')}>All calls</a></nav>
+    <div class="pills">
+      <span id="st-paused" class="pill"></span><span id="st-account" class="pill"></span>
+      <span id="st-clients" class="pill"></span><span id="st-db" class="pill" title="audit database on disk / cap"></span>
+    </div>
+    <div class="hbtns"><button id="btn-pause" class="small"></button><button id="btn-logout" class="small ghost hidden">log out</button></div>
+  </div>
+  <form id="pause-bar" class="wrap pausebar hidden">
+    <span>Every gh call is rejected until resumed.</span>
+    <input id="pause-reason" placeholder="reason (optional)" maxlength="200">
+    <button class="bad small" type="submit">pause gateway</button><button class="small ghost" type="button" id="pause-cancel">cancel</button>
+  </form>
+</header>
+<section id="login" class="auth hidden">
+  <div class="card">
+    <h2 id="login-title">Operator login</h2>
+    <p id="login-msg"></p>
+    <form id="login-form">
+      <input id="pw" type="password" placeholder="UI password" autocomplete="current-password">
+      <button class="primary" type="submit">Log in</button>
+    </form>
+    <form id="setup-form" class="hidden" autocomplete="off">
+      <input id="setup-code" placeholder="setup code" autocapitalize="characters" spellcheck="false">
+      <input id="pw-new" type="password" placeholder="new password (8+ characters)" autocomplete="new-password">
+      <input id="pw-new2" type="password" placeholder="repeat password" autocomplete="new-password">
+      <button class="primary" type="submit">Set password and log in</button>
+    </form>
+  </div>
+</section>`);
+document.body.insertAdjacentHTML('beforeend', '<div id="toast" class="toast" role="status" aria-live="polite"></div>');
+new ResizeObserver(() => document.documentElement.style.setProperty('--hdr', $('#top').offsetHeight + 'px')).observe($('#top'));
+
+let toastTimer = 0;
+function toast(msg, err) {
+  const t = $('#toast'); t.textContent = msg; t.classList.toggle('err', !!err); t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), err ? 4000 : 2500);
+}
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json','X-Ghgate':'1'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({error: 'bad response'}));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+const now = () => Date.now() / 1000 + skew;
+function ago(ts) {
+  const s = Math.max(0, Math.round(now() - ts));
+  if (s < 60) return s + 's ago'; if (s < 3600) return Math.round(s/60) + 'm ago';
+  if (s < 86400) return Math.round(s/3600) + 'h ago'; if (s < 7 * 86400) return Math.round(s/86400) + 'd ago';
+  return new Date(ts*1000).toLocaleDateString();
+}
+const fullTime = ts => new Date(ts*1000).toLocaleString();
+const tickTimes = () => $$('[data-ts]').forEach(e => { e.textContent = ago(+e.dataset.ts); });
+const badge = (text, tone) => `<span class="badge ${tone || ''}">${esc(text)}</span>`;
+const modeOpts = v => MODES.map(m => `<option${m === v ? ' selected' : ''}>${m}</option>`).join('');
+function sel(id, value) { const e = $(id); e.innerHTML = modeOpts(value); e.className = 'm-' + value; }
+function fmtSize(b) { if (b < 1048576) return Math.round(b / 1024) + ' KB'; if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB'; return (b / 1073741824).toFixed(2) + ' GB'; }
+const fmtBytes = b => b < 1024 ? b + ' B' : fmtSize(b);
+
+/* history rows, shared by the home history and the calls page */
+function outRow(r) {
+  const long = r.cmdline && r.cmdline.length > 140;
+  return `<tr class="out"><td colspan="6"><div class="panes">${long ? `<div><div class="pane-l">command</div><pre>${esc(r.cmdline)}</pre></div>` : ''}${r.stdin_text ? `<div><div class="pane-l">stdin</div><pre>${esc(r.stdin_text)}</pre></div>` : ''}<div><div class="pane-l">output${r.output_truncated ? ' (truncated)' : ''}${r.evicted ? ' (evicted)' : ''}</div><pre>${esc(r.output_text || '(empty)')}</pre></div></div></td></tr>`;
+}
+function statusSub(r) {
+  const parts = [];
+  if (r.decision && r.decision !== r.status) parts.push(`<span>${esc(r.decision)}</span>`);
+  if (r.decided_by) parts.push(`<span>by ${esc(r.decided_by)}</span>`);
+  if (r.exit_code != null) parts.push(`<span${r.exit_code ? ' class="bad"' : ''}>exit ${r.exit_code}</span>`);
+  return parts.length ? `<span class="sub">${parts.join(' · ')}</span>` : '';
+}
+function rowHtml(r) {
+  const open = openOut.has(r.id);
+  return `<tr${open ? ' class="is-open"' : ''}><td class="c-id">#${r.id}</td>
+    <td class="c-when" title="${fullTime(r.created_at)}" data-ts="${r.created_at}">${ago(r.created_at)}</td>
+    <td class="c-status">${badge(r.status, TONE[r.status])}${statusSub(r)}</td>
+    <td class="c-repo">${r.repo ? `<code>${esc(r.repo)}</code>` : '<span class="muted">–</span>'}</td>
+    <td class="c-cmd"><code class="cmdl" title="${esc(r.cmdline)}">${esc(r.cmdline)}</code>${r.reason ? `<span class="sub">${esc(r.reason)}</span>` : ''}</td>
+    <td class="c-act"><button class="small${open ? ' primary' : ''}" data-show="${r.id}" aria-expanded="${open}">${open ? 'hide' : 'output'}</button></td></tr>` + (open ? outRow(openOut.get(r.id)) : '');
+}
+const rowsHtml = (rows, none) => rows.length ? rows.map(rowHtml).join('') : `<tr><td class="none" colspan="6">${none}</td></tr>`;
+function rerenderRows() { if (PAGE === 'home') { if (state) render(); } else renderCalls(); }
+
+/* header */
+function renderHeader() {
+  const s = state, p = $('#st-paused');
+  p.textContent = s.paused ? 'paused' : 'active';
+  p.className = 'pill ' + (s.paused ? 'bad' : 'ok');
+  p.title = s.paused && s.paused_info ? `by ${s.paused_info.by} ${s.paused_info.reason || ''}` : '';
+  $('#st-account').textContent = 'gh: ' + (s.account || '?');
+  const cl = s.clients || [], waiting = cl.filter(c => c.status === 'pending'), c = $('#st-clients');
+  c.textContent = 'callers: ' + cl.filter(x => x.status === 'allowed').length + (waiting.length ? ` · ${waiting.length} waiting` : '');
+  c.className = 'pill' + (waiting.length ? ' warn' : '');
+  c.title = cl.map(x => `${x.name || x.host || x.node}: ${x.status}`).join('\n');
+  $('#st-db').textContent = 'db: ' + fmtSize(s.db_bytes || 0) + (s.db_cap_mb ? ' / ' + fmtSize(s.db_cap_mb * 1048576) : '');
+  const b = $('#btn-pause');
+  b.textContent = s.paused ? '▶ resume' : '⏸ pause';
+  b.className = 'small' + (s.paused ? ' ok' : ' danger');
+  b.title = s.paused ? 'resume the gateway' : 'pause the gateway';
+  if (s.paused) $('#pause-bar').classList.add('hidden');
+}
+
+/* home page */
+function pendingHtml(r, s) {
+  const self = !s.allow_self_approval && r.self, open = stdinCache.get(r.id);
+  return `<article class="card attn req" id="req-${r.id}">
+    <div class="req-h"><span class="rid">#${r.id}</span><span class="op">${esc(r.op)}</span><span class="arrow">→</span><span class="repo">${esc(r.repo || 'unscoped')}</span>${r.detail ? `<code>${esc(r.detail)}</code>` : ''}<span class="age" title="${fullTime(r.created_at)}" data-ts="${r.created_at}">${ago(r.created_at)}</span></div>
+    <pre>${esc(r.cmdline)}</pre>
+    <div class="facts">${r.reason ? `<span><em>reason</em>${esc(r.reason)}</span>` : ''}<span><em>from</em>${esc(r.host || '?')} (${esc(r.source)})</span>${r.stdin_len ? `<span><em>stdin</em>${fmtBytes(r.stdin_len)}</span>` : ''}${r.hints && r.hints.branch ? `<span><em>branch</em><code>${esc(r.hints.branch)}</code></span>` : ''}</div>
+    ${r.stdin_len ? `<details${open && open.open ? ' open' : ''}><summary>show stdin</summary><pre data-stdin="${r.id}">${open && open.text != null ? esc(open.text) : 'loading…'}</pre></details>` : ''}
+    <div class="actions">
+      <button class="ok" data-act="approve" data-id="${r.id}"${self ? ' disabled title="requested from this tailnet node"' : ''}>✓ approve</button>
+      <span class="sp"></span>
+      <input class="reason" data-reason="${r.id}" placeholder="deny reason (optional)" maxlength="200" aria-label="deny reason">
+      <button class="danger" data-act="deny" data-id="${r.id}">✕ deny</button>
+    </div>
+    ${self ? '<p class="note">Requested from this tailnet node; self-approval is off, approve it from Telegram.</p>' : ''}
+  </article>`;
+}
+function callerHtml(c) {
+  return `<div class="card caller${c.status === 'pending' ? ' attn' : ''}">
+    <div>
+      <div class="caller-h"><b>${esc(c.name || c.host || c.node)}</b>${badge(c.status, TONE[c.status])}${c.user ? `<span class="muted">${esc(c.user)}</span>` : ''}${c.node.startsWith('ip:') ? '<span class="flag">⚠ not a tailscale node identity</span>' : ''}</div>
+      <div class="facts"><span><code>${esc(c.node)}</code></span>${(c.ips || []).length ? `<span><em>ips</em>${esc(c.ips.join(', '))}</span>` : ''}${c.host ? `<span><em>host</em>${esc(c.host)}</span>` : ''}<span><em>first seen</em><span data-ts="${c.first_seen}">${ago(c.first_seen)}</span></span>${c.last_seen ? `<span><em>last call</em><span data-ts="${c.last_seen}">${ago(c.last_seen)}</span></span>` : ''}${c.decided_by ? `<span><em>${esc(c.status)} by</em>${esc(c.decided_by)}</span>` : ''}</div>
+    </div>
+    <div class="actions">
+      ${c.status !== 'allowed' ? `<button class="small ok" data-cact="allow" data-node="${esc(c.node)}">✓ allow</button>` : ''}
+      ${c.status !== 'denied' ? `<button class="small danger" data-cact="deny" data-node="${esc(c.node)}">✕ deny</button>` : ''}
+      <button class="small ghost" data-cact="forget" data-node="${esc(c.node)}">forget</button>
+    </div>
+  </div>`;
+}
+let hashDone = '';
+function render() {
+  const s = state, cl = s.clients || [], waiting = cl.filter(c => c.status === 'pending');
+  renderHeader();
+  $('#pending-count').textContent = s.pending.length ? `${s.pending.length} waiting` : '';
+  $('#pending-count').className = 'count' + (s.pending.length ? ' warn' : '');
+
+  const pendKey = JSON.stringify([s.pending, s.allow_self_approval]);
+  if (pendKey !== lastPendKey) {
+    lastPendKey = pendKey;
+    const reasons = new Map($$('[data-reason]').map(i => [i.dataset.reason, i.value]));
+    const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.reason : undefined;
+    $$('[data-stdin]').forEach(pre => { const c = stdinCache.get(+pre.dataset.stdin); if (c) c.open = pre.closest('details').open; });
+    $('#pending').innerHTML = s.pending.length ? s.pending.map(r => pendingHtml(r, s)).join('') : '<p class="empty">nothing waiting</p>';
+    $$('[data-reason]').forEach(i => { if (reasons.has(i.dataset.reason)) i.value = reasons.get(i.dataset.reason); if (i.dataset.reason === focused) i.focus(); });
+    $$('[data-stdin]').forEach(pre => pre.closest('details').addEventListener('toggle', async ev => {
+      const id = +pre.dataset.stdin, c = stdinCache.get(id) || {}; c.open = ev.target.open; stdinCache.set(id, c);
+      if (ev.target.open && c.text == null) {
+        try { const j = await api('/api/request/' + id); c.text = j.request.stdin_text; pre.textContent = c.text; }
+        catch (e) { pre.textContent = 'could not load: ' + e.message; }
+      }
+    }));
+  }
+
+  $('#clients-count').textContent = waiting.length ? `${waiting.length} waiting` : '';
+  $('#clients-count').className = 'count' + (waiting.length ? ' warn' : '');
+  const cliKey = JSON.stringify(cl);
+  if (cliKey !== lastCliKey) {
+    lastCliKey = cliKey;
+    $('#clients-list').innerHTML = cl.length ? cl.map(callerHtml).join('') : '<p class="empty">no node has called yet</p>';
+  }
+  if (location.hash && location.hash !== hashDone) {
+    const t = document.getElementById(location.hash.slice(1));
+    if (t) { hashDone = location.hash; t.scrollIntoView({behavior: 'smooth'}); }
+  }
+
+  const polKey = JSON.stringify(s.policy);
+  if (!policyDirty && polKey !== lastPolKey) { lastPolKey = polKey; renderPolicy(s.policy); }
+
+  const histKey = JSON.stringify(s.recent) + '|' + [...openOut.keys()].join(',');
+  if (histKey !== lastHistKey) {
+    lastHistKey = histKey;
+    $('#history tbody').innerHTML = rowsHtml(s.recent, 'no calls yet');
+  }
+  tickTimes();
+}
+addEventListener('hashchange', () => { hashDone = ''; if (state && PAGE === 'home') render(); });
+
+function setDirty(v) {
+  policyDirty = v;
+  if (PAGE !== 'home') return;
+  $('#pol-dirty').classList.toggle('hidden', !v); $('#pol-revert').classList.toggle('hidden', !v);
+}
+function renderPolicy(p) {
+  sel('#def-reads', p.default.reads); sel('#def-writes', p.default.writes);
+  sel('#uns-reads', p.unscoped.reads); sel('#uns-writes', p.unscoped.writes);
+  const names = Object.keys(p.repos).sort();
+  $('#repos tbody').innerHTML = names.length ? names.map(name => `
+    <tr data-repo="${esc(name)}"><td><code>${esc(name)}</code></td>
+    <td><select class="r m-${esc(p.repos[name].reads)}" aria-label="reads">${modeOpts(p.repos[name].reads)}</select></td>
+    <td><select class="w m-${esc(p.repos[name].writes)}" aria-label="writes">${modeOpts(p.repos[name].writes)}</select></td>
+    <td><button class="small ghost" data-rm="${esc(name)}" title="remove">remove</button></td></tr>`).join('')
+    : '<tr><td class="none" colspan="4">no repo rules; unlisted defaults apply</td></tr>';
+  $('#always-approve').value = p.always_approve.join(', ');
+  $('#always-deny').value = p.always_deny.join(', ');
+}
+function collectPolicy() {
+  const repos = {};
+  $$('#repos tbody tr[data-repo]').forEach(tr => { repos[tr.dataset.repo] = {reads: tr.querySelector('.r').value, writes: tr.querySelector('.w').value}; });
+  const list = v => v.split(',').map(x => x.trim()).filter(Boolean);
+  return { default: {reads: $('#def-reads').value, writes: $('#def-writes').value}, unscoped: {reads: $('#uns-reads').value, writes: $('#uns-writes').value}, repos, always_approve: list($('#always-approve').value), always_deny: list($('#always-deny').value) };
+}
+function addRepo() {
+  const name = $('#new-repo').value.trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(name)) return toast('owner/repo expected', true);
+  const p = collectPolicy(); p.repos[name] = p.repos[name] || {reads:'auto', writes:'approve'};
+  renderPolicy(p); $('#new-repo').value = ''; setDirty(true);
+}
+
+/* calls page */
+function readQuery() {
+  const p = new URLSearchParams(location.search);
+  calls.q = p.get('q') || ''; calls.repo = p.get('repo') || '';
+  calls.status = STATUSES.includes(p.get('status')) ? p.get('status') : 'all';
+  calls.offset = Math.max(0, parseInt(p.get('offset'), 10) || 0);
+}
+function callParams() {
+  const p = new URLSearchParams();
+  if (calls.q) p.set('q', calls.q);
+  if (calls.status !== 'all') p.set('status', calls.status);
+  if (calls.repo) p.set('repo', calls.repo);
+  if (calls.offset) p.set('offset', calls.offset);
+  return p;
+}
+let callSeq = 0;
+async function loadCalls() {
+  const p = callParams(), qs = p.toString(), seq = ++callSeq;
+  history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+  p.set('offset', calls.offset); p.set('limit', LIMIT);
+  $('#main').classList.add('busy');
+  try {
+    const j = await api('/api/calls?' + p);
+    if (seq !== callSeq) return;
+    if (!j.rows.length && calls.offset > 0 && j.total > 0) { calls.offset = Math.floor((j.total - 1) / LIMIT) * LIMIT; return loadCalls(); }
+    calls.rows = j.rows; calls.total = j.total; calls.offset = j.offset ?? calls.offset; calls.loaded = true;
+    renderCalls();
+  } catch (e) { if (seq === callSeq) toast(e.message, true); }
+  finally { if (seq === callSeq) $('#main').classList.remove('busy'); }
+}
+function renderCalls() {
+  const a = calls.offset + 1, b = calls.offset + calls.rows.length, filtered = calls.q || calls.repo || calls.status !== 'all';
+  $('#calls tbody').innerHTML = calls.loaded ? rowsHtml(calls.rows, filtered ? 'no calls match these filters' : 'no calls yet') : '';
+  $('#calls-count').textContent = calls.loaded ? `${calls.total} total` : '';
+  const info = calls.total ? `showing <b>${a}–${b}</b> of ${calls.total}` : (calls.loaded ? 'no results' : 'loading…');
+  $$('[data-pager]').forEach(el => {
+    el.innerHTML = `<span>${info}</span><span class="sp"></span><button class="small" data-page="-1"${calls.offset <= 0 ? ' disabled' : ''}>← prev</button><button class="small" data-page="1"${b >= calls.total ? ' disabled' : ''}>next →</button>`;
+  });
+  tickTimes();
+}
+function initCalls() {
+  readQuery();
+  $('#f-status').innerHTML = STATUSES.map(s => `<option value="${s}"${s === calls.status ? ' selected' : ''}>${s === 'all' ? 'all statuses' : s}</option>`).join('');
+  $('#f-q').value = calls.q; $('#f-repo').value = calls.repo;
+  renderCalls();
+  let t = 0;
+  const later = () => { clearTimeout(t); t = setTimeout(() => { calls.q = $('#f-q').value.trim(); calls.repo = $('#f-repo').value.trim(); calls.offset = 0; loadCalls(); }, 300); };
+  $('#f-q').addEventListener('input', later); $('#f-repo').addEventListener('input', later);
+  $('#f-status').addEventListener('change', () => { calls.status = $('#f-status').value; calls.offset = 0; loadCalls(); });
+  $('#calls-form').addEventListener('submit', ev => { ev.preventDefault(); clearTimeout(t); calls.q = $('#f-q').value.trim(); calls.repo = $('#f-repo').value.trim(); calls.offset = 0; loadCalls(); });
+  document.addEventListener('keydown', ev => {
+    if (ev.key === '/' && !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) { ev.preventDefault(); $('#f-q').focus(); }
+  });
+  setInterval(() => { if (!document.hidden) tickTimes(); }, 15000);
+}
+
+/* auth + refresh */
+function showLogin(mode) {
+  authed = false; document.body.classList.remove('authed');
+  $('#login').classList.remove('hidden'); $('#main').classList.add('hidden'); $('#btn-logout').classList.add('hidden');
+  const setup = mode === 'unset';
+  $('#login-form').classList.toggle('hidden', setup); $('#setup-form').classList.toggle('hidden', !setup);
+  $('#login-title').textContent = setup ? 'First access' : 'Operator login';
+  $('#login-msg').textContent = setup ? 'No operator password yet. Enter the setup code the gateway sent to Telegram (or journalctl -u ghgate on bob) and choose a password.' : 'This gateway relays gh for the tailnet. Log in to review and approve calls.';
+}
+async function refresh(withCalls) {
+  try {
+    const s = await api('/api/state');
+    if (s.auth === 'unset' || s.auth === 'required') { state = null; return showLogin(s.auth); }
+    state = s; skew = (s.now || Date.now() / 1000) - Date.now() / 1000;
+    const first = !authed;
+    authed = true; document.body.classList.add('authed');
+    $('#login').classList.add('hidden'); $('#main').classList.remove('hidden'); $('#btn-logout').classList.remove('hidden');
+    if (PAGE === 'home') render();
+    else { renderHeader(); if (first || withCalls) loadCalls(); }
+  } catch (e) { toast('refresh failed: ' + e.message, true); }
+}
+async function act(fn) { try { await fn(); } catch (e) { toast(e.message, true); } }
+
+$('#login-form').addEventListener('submit', ev => { ev.preventDefault(); act(async () => { await api('/api/login', {password: $('#pw').value}); $('#pw').value = ''; refresh(); }); });
+$('#setup-form').addEventListener('submit', ev => {
+  ev.preventDefault();
+  const pw = $('#pw-new').value, pw2 = $('#pw-new2').value;
+  if (pw.length < 8) return toast('password needs at least 8 characters', true);
+  if (pw !== pw2) return toast('passwords differ', true);
+  act(async () => { await api('/api/setup', {code: $('#setup-code').value.trim(), password: pw}); $('#pw-new').value = $('#pw-new2').value = $('#setup-code').value = ''; toast('password set'); refresh(); });
+});
+$('#btn-logout').addEventListener('click', () => act(async () => { await api('/api/logout', {}); refresh(); }));
+$('#btn-pause').addEventListener('click', () => {
+  if (!state) return;
+  if (state.paused) return act(async () => { await api('/api/pause', {paused: false}); toast('resumed'); refresh(); });
+  const bar = $('#pause-bar'); bar.classList.toggle('hidden');
+  if (!bar.classList.contains('hidden')) $('#pause-reason').focus();
+});
+$('#pause-cancel').addEventListener('click', () => $('#pause-bar').classList.add('hidden'));
+$('#pause-bar').addEventListener('submit', ev => {
+  ev.preventDefault();
+  act(async () => { await api('/api/pause', {paused: true, reason: $('#pause-reason').value.trim()}); $('#pause-reason').value = ''; $('#pause-bar').classList.add('hidden'); toast('paused'); refresh(); });
+});
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('button'); if (!b || b.disabled) return;
+  act(async () => {
+    if (b.dataset.cact) { const r = await api('/api/client', {node: b.dataset.node, action: b.dataset.cact}); toast(r.msg || 'done'); refresh(); }
+    else if (b.dataset.act) {
+      const inp = $(`[data-reason="${b.dataset.id}"]`);
+      const r = await api('/api/' + b.dataset.act, {id: +b.dataset.id, reason: b.dataset.act === 'deny' && inp ? inp.value.trim() : ''});
+      toast(r.msg || 'done'); refresh();
+    }
+    else if (b.dataset.show) {
+      const id = +b.dataset.show;
+      if (openOut.has(id)) openOut.delete(id);
+      else { b.disabled = true; try { const j = await api('/api/request/' + id); openOut.set(id, j.request); } finally { b.disabled = false; } }
+      rerenderRows();
+    }
+    else if (b.dataset.page) { calls.offset = Math.max(0, calls.offset + (+b.dataset.page) * LIMIT); await loadCalls(); if (b.closest('.bottom')) $('#main').scrollIntoView(); }
+    else if (b.dataset.rm) {
+      const tb = b.closest('tbody'); b.closest('tr').remove(); setDirty(true);
+      if (!tb.children.length) renderPolicy(collectPolicy());
+    }
+    else if (b.id === 'add-repo') addRepo();
+    else if (b.id === 'pol-revert') { setDirty(false); lastPolKey = ''; if (state) render(); }
+    else if (b.id === 'save-policy') { const r = await api('/api/policy', {policy: collectPolicy()}); setDirty(false); lastPolKey = JSON.stringify(r.policy); renderPolicy(r.policy); toast('policy saved'); }
+    else if (b.id === 'calls-refresh') await refresh(true);
+  });
+});
+document.addEventListener('change', ev => {
+  if (!ev.target.closest('#policy')) return;
+  if (ev.target.tagName === 'SELECT') { ev.target.className = ev.target.className.replace(/\bm-\w+/, '').trim() + ' m-' + ev.target.value; setDirty(true); }
+});
+document.addEventListener('input', ev => { if (ev.target.closest('#policy') && ev.target.id !== 'new-repo' && ev.target.tagName === 'INPUT') setDirty(true); });
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Enter') return;
+  if (ev.target.id === 'new-repo') { ev.preventDefault(); addRepo(); }
+  else if (ev.target.dataset && ev.target.dataset.reason) { ev.preventDefault(); $(`button[data-act="deny"][data-id="${ev.target.dataset.reason}"]`).click(); }
+});
+
+if (PAGE === 'calls') initCalls();
+refresh();
+if (PAGE === 'home') {
+  setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+}
