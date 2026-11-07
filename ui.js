@@ -13,25 +13,28 @@ const openOut = new Map();  // request id -> loaded request; survives the 3 s re
 const stdinCache = new Map();  // request id -> stdin text of a pending card
 const calls = {q: '', status: 'all', repo: '', offset: 0, total: 0, rows: [], loaded: false};
 
-/* shared chrome: header, login/setup forms, toast */
+/* shared chrome: header, status strip, login/setup forms, toast */
+const svg = d => `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
+const IC = {pause: svg('M4 3h3v10H4zM9 3h3v10H9z'), play: svg('M5 2.5v11l9-5.5z'), x: svg('M3.5 4.6l1.1-1.1L8 6.9l3.4-3.4 1.1 1.1L9.1 8l3.4 3.4-1.1 1.1L8 9.1l-3.4 3.4-1.1-1.1L6.9 8z'),
+  out: svg('M7 2H2v12h5v-1.6H3.6V3.6H7zM10.5 4.2L9.4 5.3l1.9 1.9H5.5v1.6h5.8l-1.9 1.9 1.1 1.1L14.3 8z')};
 const cur = p => PAGE === p ? ' aria-current="page"' : '';
 document.body.insertAdjacentHTML('afterbegin', `
 <header class="top" id="top">
   <div class="wrap bar">
     <a class="brand" href="/">ghgate</a>
     <nav class="nav"><a href="/"${cur('home')}>Home</a><a href="/calls"${cur('calls')}>All calls</a></nav>
-    <div class="pills">
-      <span id="st-paused" class="pill"></span><span id="st-account" class="pill"></span>
-      <span id="st-clients" class="pill"></span><span id="st-db" class="pill" title="audit database on disk / cap"></span>
-    </div>
-    <div class="hbtns"><button id="btn-pause" class="small"></button><button id="btn-logout" class="small ghost hidden">log out</button></div>
+    <div class="hbtns"><button id="btn-pause" class="sq lab"></button><button id="btn-logout" class="sq lab ghost hidden" title="log out" aria-label="log out">${IC.out}<span class="lbl">log out</span></button></div>
   </div>
   <form id="pause-bar" class="wrap pausebar hidden">
     <span>Every gh call is rejected until resumed.</span>
-    <input id="pause-reason" placeholder="reason (optional)" maxlength="200">
-    <button class="bad small" type="submit">pause gateway</button><button class="small ghost" type="button" id="pause-cancel">cancel</button>
+    <input id="pause-reason" placeholder="reason (optional)" maxlength="200" aria-label="pause reason">
+    <button class="bad" type="submit">pause</button><button class="ghost" type="button" id="pause-cancel">cancel</button>
   </form>
 </header>
+<div class="strip"><div class="wrap strip-in">
+  <span id="st-paused" class="st"></span><span id="st-account" class="kv"></span>
+  <span id="st-clients" class="kv"></span><span id="st-db" class="kv" title="audit database on disk / cap"></span>
+</div></div>
 <section id="login" class="auth hidden">
   <div class="card">
     <h2 id="login-title">Operator login</h2>
@@ -96,7 +99,7 @@ function rowHtml(r) {
     <td class="c-status">${badge(r.status, TONE[r.status])}${statusSub(r)}</td>
     <td class="c-repo">${r.repo ? `<code>${esc(r.repo)}</code>` : '<span class="muted">–</span>'}</td>
     <td class="c-cmd"><code class="cmdl" title="${esc(r.cmdline)}">${esc(r.cmdline)}</code>${r.reason ? `<span class="sub">${esc(r.reason)}</span>` : ''}</td>
-    <td class="c-act"><button class="small${open ? ' primary' : ''}" data-show="${r.id}" aria-expanded="${open}">${open ? 'hide' : 'output'}</button></td></tr>` + (open ? outRow(openOut.get(r.id)) : '');
+    <td class="c-act"><button class="sq tog" data-show="${r.id}" aria-expanded="${open}" aria-label="${open ? 'hide output' : 'show output'}" title="${open ? 'hide output' : 'show output'}"></button></td></tr>` + (open ? outRow(openOut.get(r.id)) : '');
 }
 const rowsHtml = (rows, none) => rows.length ? rows.map(rowHtml).join('') : `<tr><td class="none" colspan="6">${none}</td></tr>`;
 function rerenderRows() { if (PAGE === 'home') { if (state) render(); } else renderCalls(); }
@@ -105,18 +108,21 @@ function rerenderRows() { if (PAGE === 'home') { if (state) render(); } else ren
 function renderHeader() {
   const s = state, p = $('#st-paused');
   p.textContent = s.paused ? 'paused' : 'active';
-  p.className = 'pill ' + (s.paused ? 'bad' : 'ok');
+  p.className = 'st ' + (s.paused ? 'bad' : 'ok');
   p.title = s.paused && s.paused_info ? `by ${s.paused_info.by} ${s.paused_info.reason || ''}` : '';
-  $('#st-account').textContent = 'gh: ' + (s.account || '?');
+  $('#st-account').innerHTML = '<em>gh</em>' + esc(s.account || '?');
   const cl = s.clients || [], waiting = cl.filter(c => c.status === 'pending'), c = $('#st-clients');
-  c.textContent = 'callers: ' + cl.filter(x => x.status === 'allowed').length + (waiting.length ? ` · ${waiting.length} waiting` : '');
-  c.className = 'pill' + (waiting.length ? ' warn' : '');
+  c.innerHTML = '<em>callers</em>' + cl.filter(x => x.status === 'allowed').length + (waiting.length ? ` <b>· ${waiting.length} waiting</b>` : '');
+  c.className = 'kv' + (waiting.length ? ' warn' : '');
   c.title = cl.map(x => `${x.name || x.host || x.node}: ${x.status}`).join('\n');
-  $('#st-db').textContent = 'db: ' + fmtSize(s.db_bytes || 0) + (s.db_cap_mb ? ' / ' + fmtSize(s.db_cap_mb * 1048576) : '');
+  $('#st-db').innerHTML = '<em>db</em>' + fmtSize(s.db_bytes || 0) + (s.db_cap_mb ? ' / ' + fmtSize(s.db_cap_mb * 1048576) : '');
   const b = $('#btn-pause');
-  b.textContent = s.paused ? '▶ resume' : '⏸ pause';
-  b.className = 'small' + (s.paused ? ' ok' : ' danger');
-  b.title = s.paused ? 'resume the gateway' : 'pause the gateway';
+  if (b.dataset.on !== String(s.paused)) {
+    b.dataset.on = s.paused;
+    b.innerHTML = (s.paused ? IC.play : IC.pause) + `<span class="lbl">${s.paused ? 'resume' : 'pause'}</span>`;
+    b.className = 'sq lab' + (s.paused ? ' ok' : ' danger');
+    b.title = s.paused ? 'resume the gateway' : 'pause the gateway'; b.setAttribute('aria-label', b.title);
+  }
   if (s.paused) $('#pause-bar').classList.add('hidden');
 }
 
@@ -211,7 +217,7 @@ function renderPolicy(p) {
     <tr data-repo="${esc(name)}"><td><code>${esc(name)}</code></td>
     <td><select class="r m-${esc(p.repos[name].reads)}" aria-label="reads">${modeOpts(p.repos[name].reads)}</select></td>
     <td><select class="w m-${esc(p.repos[name].writes)}" aria-label="writes">${modeOpts(p.repos[name].writes)}</select></td>
-    <td><button class="small ghost" data-rm="${esc(name)}" title="remove">remove</button></td></tr>`).join('')
+    <td><button class="sq ghost" data-rm="${esc(name)}" title="remove" aria-label="remove ${esc(name)}">${IC.x}</button></td></tr>`).join('')
     : '<tr><td class="none" colspan="4">no repo rules; unlisted defaults apply</td></tr>';
   $('#always-approve').value = p.always_approve.join(', ');
   $('#always-deny').value = p.always_deny.join(', ');
@@ -263,9 +269,9 @@ function renderCalls() {
   const a = calls.offset + 1, b = calls.offset + calls.rows.length, filtered = calls.q || calls.repo || calls.status !== 'all';
   $('#calls tbody').innerHTML = calls.loaded ? rowsHtml(calls.rows, filtered ? 'no calls match these filters' : 'no calls yet') : '';
   $('#calls-count').textContent = calls.loaded ? `${calls.total} total` : '';
-  const info = calls.total ? `showing <b>${a}–${b}</b> of ${calls.total}` : (calls.loaded ? 'no results' : 'loading…');
+  const info = calls.total ? `<i>showing </i><b>${a}–${b}</b> of ${calls.total}` : (calls.loaded ? 'no results' : 'loading…');
   $$('[data-pager]').forEach(el => {
-    el.innerHTML = `<span>${info}</span><span class="sp"></span><button class="small" data-page="-1"${calls.offset <= 0 ? ' disabled' : ''}>← prev</button><button class="small" data-page="1"${b >= calls.total ? ' disabled' : ''}>next →</button>`;
+    el.innerHTML = `<button class="sq pg" data-page="-1" aria-label="previous page" title="previous page"${calls.offset <= 0 ? ' disabled' : ''}></button><span>${info}</span><button class="sq pg" data-page="1" aria-label="next page" title="next page"${b >= calls.total ? ' disabled' : ''}></button>`;
   });
   tickTimes();
 }

@@ -1,5 +1,6 @@
+import os
 import sys, json
-sys.path.insert(0, "/home/franco/ghgate")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import policy as P
 
 POL = P.validate_policy({**P.DEFAULT_POLICY, "repos": {"Hyodar/ghgate-test": {"reads": "auto", "writes": "auto"},

@@ -22,7 +22,7 @@
   </section>
 
   <section class="sec">
-    <div class="sec-h"><h2 id="policy-h">Policy</h2><span class="end"><span id="pol-dirty" class="dirty hidden">● unsaved changes</span></span></div>
+    <div class="sec-h"><h2 id="policy-h">Policy</h2><span class="end"><span id="pol-dirty" class="count warn hidden">unsaved</span></span></div>
     <div class="card" id="policy">
       <div class="modes">
         <div class="mrow"><span>Unlisted repos<small>any repo not in the table below</small></span>
@@ -32,14 +32,14 @@
       </div>
       <h3>Repositories</h3>
       <div class="tbl repotbl"><table id="repos" class="mini"><thead><tr><th>repo</th><th>reads</th><th>writes</th><th></th></tr></thead><tbody></tbody></table></div>
-      <div class="addrow"><input id="new-repo" placeholder="owner/repo" spellcheck="false" autocapitalize="off"><button id="add-repo" class="small">add repo</button></div>
+      <div class="addrow"><input id="new-repo" placeholder="owner/repo" spellcheck="false" autocapitalize="off"><button id="add-repo">add repo</button></div>
       <div class="two">
         <label class="field">always approve (ops)<input id="always-approve" spellcheck="false" autocapitalize="off"></label>
         <label class="field">always deny (ops)<input id="always-deny" spellcheck="false" autocapitalize="off"></label>
       </div>
       <div class="savebar">
-        <button id="save-policy" class="primary small">save policy</button>
-        <button id="pol-revert" class="small ghost hidden">discard changes</button>
+        <button id="save-policy" class="primary">save policy</button>
+        <button id="pol-revert" class="ghost hidden">discard</button>
         <span class="help">reads = list/view/diff/checks/api GET · writes = everything else · ops look like <code>pr merge</code>, <code>api DELETE</code></span>
       </div>
     </div>

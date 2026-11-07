@@ -63,7 +63,7 @@ Threat: the client machine (hetzner, where the agent runs) is compromised or mis
 Policy unit tests: `python3 -I ~/ghgate/test_policy.py` (run after any change to policy.py).
 
 ## Network notes
-- bob has a Hetzner primary IPv4 (<bob-public-ipv4>) and IPv6 (2a01:4f8:1c16:7ab8::1); both firewalled, inbound only from tailscale0.
+- bob has a Hetzner primary IPv4 (<bob-public-ipv4>) and IPv6 (<bob-public-ipv6>); both firewalled, inbound only from tailscale0.
 - `/etc/gai.conf` prefers IPv4 destinations: Telegram's IPv6 path from Hetzner drops ~10% of connections.
 - DNS: tailscaled manages `/etc/resolv.conf` (MagicDNS 100.100.100.100 forwarding to the Hetzner resolvers learned from dhcpcd). If resolution breaks after network changes, `systemctl restart tailscaled`.
 - Admin ssh is `root@<gate-address>` (tailnet). Recovery without tailscale: Hetzner console.
