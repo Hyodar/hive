@@ -118,5 +118,46 @@ except ValueError as e: print("ok   unscoped auto rejected:", e)
 try:
     P.validate_policy({**P.DEFAULT_POLICY, "repos": {"a/b": {}, "A/B": {}}}); print("FAIL case dup accepted"); fails += 1
 except ValueError as e: print("ok   case dup rejected")
+# audit 2026-11-07: what the classifier must keep getting right
+t(["api", "graphql", "-f", 'query=query Q { viewer { login } }\n# """\nmutation M { x }\n# """', "-f", "operationName=M"], "approve", op="api graphql mutation", note="comment-wrapped mutation")
+t(["api", "graphql", "-f", "query=query Q { viewer { login } } # c\rmutation M { x }"], "approve", op="api graphql mutation", note="CR ends a comment")
+t(["api", "graphql", "-f", 'query={repository(owner:"Secr\\u0065t",name:"repo"){id}}'], "blocked", note="escaped owner decoded")
+t(["api", "graphql", "-f", 'query={a:repository(owner:"Hyodar",name:"ghgate-test"){id} b:repository(owner:"Hyodar",name:"tundra"){id}}'], "run", note="reads: both auto")
+t(["api", "graphql", "-f", 'query=mutation{a} query{b:repository(owner:"Hyodar",name:"ghgate-test"){id}}'], "approve", note="mutation anywhere")
+t(["api", "graphql", "-f", 'query={repository(owner:"""Hyodar""",name:"x"){id}}'], "approve", note="unresolved repo needs a human")
+t(["api", "graphql", "-f", "query={viewer{login}}", "-f", "query=mutation{x}"], "blocked", note="query twice")
+t(["api", "markdown", "--field=text=@/etc/hostname"], "blocked", note="typed field reads a file")
+t(["api", "markdown", "-F", "text=@-"], "run", note="stdin stays allowed")
+assert P.check_files(["--field=text=@/etc/hostname"], "/nonexistent")
+assert P.check_files(["../../etc/passwd#label"], "/tmp")
+t(["api", "repos/Hyodar/ghgate-test", "--template", "--", "-XDELETE"], "blocked", note="-- refused")
+t(["issue", "create", "--title", "--", "--repo", "Hyodar/tundra"], "blocked")
+t(["release", "create", "v1", "./asset.tgz", "--notes", "x"], "blocked", note="release assets")
+t(["release", "create", "v1", "--notes", "x"], "run", op="release create")
+t(["project", "delete", "1", "--owner", "x"], "approve", repo=None, note="projects are unscoped")
+t(["project", "unknown"], "blocked")
+t(["secret", "set", "X", "--org", "other", "--body", "v"], "approve", repo=None, note="org scope unscoped")
+t(["issue", "transfer", "1", "Secret/repo", "-R", "Hyodar/ghgate-test"], "blocked", note="destination checked")
+t(["label", "clone", "Secret/repo", "-R", "Hyodar/ghgate-test"], "blocked", note="source checked")
+t(["search", "code", "repo:Secret/repo token"], "blocked", note="repo: qualifier")
+t(["search", "code", "repo:Hyodar/ghgate-test token"], "run", repo="Hyodar/ghgate-test")
+t(["api", "search/code?q=repo:Secret/repo+token"], "blocked")
+t(["api", "repos/Hyodar/ghgate-test/dispatches", "-f", "event_type=x"], "approve", note="dispatches sensitive")
+t(["api", "repos/Hyodar/ghgate-test/Hooks", "-f", "name=web"], "approve", note="case-insensitive sensitive")
+t(["api", "REPOS/Hyodar/ghgate-test"], "blocked", note="uppercase root")
+t(["workflow", "run", "ci.yml"], "approve", note="workflow run sensitive")
+relaxed = P.validate_policy({**POL, "always_approve": []})
+v = P.decide(P.classify(["secret", "set", "X", "--body", "v"], H), relaxed)[0]
+print("ok   sensitive ops are not configurable" if v == "approve" else "FAIL sensitive ops configurable"); fails += v != "approve"
+v = P.redact(["api", "user", "--header=X-Token: abc"])
+print("ok   redact --header=" if v == ["api", "user", "--header=X-Token: [redacted]"] else "FAIL redact --header="); fails += v != ["api", "user", "--header=X-Token: [redacted]"]
+v = P.redact(["api", "graphql", "-f", 'query=mutation{ x(password:"hunter2") }'])[3]
+print("ok   redact graphql literal" if "hunter2" not in v and "[redacted]" in v else "FAIL redact graphql literal"); fails += "hunter2" in v
+assert P.stdin_sensitive(["api", "graphql", "--input", "-"], b'{"query":"mutation{ x(password:\\"h\\") }"}')
+assert not P.stdin_sensitive(["api", "graphql", "--input", "-"], b'{"query":"{ viewer { login } }"}')
+print("ok   stdin_sensitive graphql")
+v = P.redact(["api", "repos/a/b", "-X", "PATCH", "-F", "private=false", "-f", "private_key=abc"])
+print("ok   private=false stays visible, private_key does not" if v[5] == "private=false" and v[7] == "private_key=[redacted]" else f"FAIL redact private: {v}"); fails += v[5] != "private=false"
+
 print("FAILS:", fails)
 sys.exit(1 if fails else 0)

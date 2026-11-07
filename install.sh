@@ -22,12 +22,20 @@ usermod -d /var/empty/ghclient -s /usr/local/lib/ghgate/ghgate_shell ghclient
 install -d -m 750 -o root -g ghgate /etc/ghgate
 [ -f /etc/ghgate/config.json ] || install -m 640 -o root -g ghgate config.json /etc/ghgate/config.json
 touch /etc/ssh/ghgate_authorized_keys
+chown root:root /etc/ssh/ghgate_authorized_keys
 chmod 644 /etc/ssh/ghgate_authorized_keys
 
 install -d -m 700 -o ghgate -g ghgate /var/lib/ghgate
 install -d -m 700 -o ghgate -g ghgate /var/lib/ghgate/gh
 [ -f /var/lib/ghgate/policy.json ] || install -m 600 -o ghgate -g ghgate policy.json /var/lib/ghgate/policy.json
 [ -f /var/lib/ghgate/gh/config.yml ] || install -m 600 -o ghgate -g ghgate gh-config.yml /var/lib/ghgate/gh/config.yml
+# files kept from an earlier install get their owners and modes repaired, whatever happened to them since
+chown root:ghgate /etc/ghgate/config.json; chmod 640 /etc/ghgate/config.json
+chown -R ghgate:ghgate /var/lib/ghgate; chmod 700 /var/lib/ghgate /var/lib/ghgate/gh
+find /var/lib/ghgate -type f -exec chmod 600 {} +
+for f in /etc/ghgate/config.json /var/lib/ghgate/policy.json /var/lib/ghgate/gh/hosts.yml /var/lib/ghgate/gh/config.yml; do
+  [ -L "$f" ] && { echo "refusing: $f is a symlink" >&2; exit 1; }
+done
 
 install -m 644 ghgate.service /etc/systemd/system/ghgate.service
 install -m 644 sshd-ghgate.conf /etc/ssh/sshd_config.d/10-ghgate.conf

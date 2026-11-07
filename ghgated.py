@@ -64,6 +64,10 @@ MAX_PENDING_PER_SOURCE = 10      # approvals one client may have waiting at once
 MAX_CLIENT_WAITERS = 8           # calls held at once while a node waits to be allowed
 SETUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # first-access setup code, no look-alike characters
 RATE_WINDOW_S, RATE_MAX = 600, 240   # requests per client per window
+MAX_ARGV_ITEMS, MAX_ARG_CHARS, MAX_ARGV_CHARS = 512, 32 * 1024, 256 * 1024
+MAX_STORED_STDIN = 1024 * 1024   # stdin kept in the audit db per request (the run itself gets all of it)
+SUB_QUEUE_FRAMES = 512           # frames a `wait` reader may lag behind before it is dropped
+NODE_CACHE_S = 600               # ip -> tailscale node identity
 
 TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -174,6 +178,11 @@ def output_summary(frames, code):
 
 # ---- stored blobs: zlib since 2026-11-07 (rows with enc=0 are raw) ----------------
 
+def printable(s):
+    """s with control characters shown as escapes, so a command reads the same on Telegram, the UI and the log."""
+    return "".join(c if c >= " " and c != "\x7f" else f"\\x{ord(c):02x}" for c in s)
+
+
 def zpack(b):
     return zlib.compress(b, 6) if b else b
 
@@ -254,21 +263,29 @@ class Run:
                     self.truncated = True
             else:
                 self.truncated = True
-            for q in self.subs:
-                q.put((kind, data))
+            for q in list(self.subs):
+                try:
+                    q.put_nowait((kind, data))
+                except queue.Full:
+                    q.dropped = True   # the reader fell too far behind; it learns so once it drains its queue
+                    self.subs.remove(q)
 
     def finish(self, code):
         with self.lock:
             self.exit_code = code
             self.status = "done"
             for q in self.subs:
-                q.put((F_EXIT, bytes([code & 0xFF])))
+                try:
+                    q.put_nowait((F_EXIT, bytes([code & 0xFF])))
+                except queue.Full:
+                    q.dropped = True
             self.subs = []
             self.cond.notify_all()
 
     def attach(self):
         with self.lock:
-            q = queue.Queue()
+            q = queue.Queue(maxsize=SUB_QUEUE_FRAMES)
+            q.dropped = False
             replay = list(self.frames)
             if self.status == "done":
                 replay.append((F_EXIT, bytes([(self.exit_code or 0) & 0xFF])))
@@ -320,6 +337,8 @@ class Gateway:
         self.ui_urls = []
         self.node_cache = {}
         self.node_lock = threading.Lock()
+        self.admit_lock = threading.Lock()   # pending-cap check and registration of a request, together
+        self.login_lock = threading.Lock()   # one UI login or setup attempt at a time
         self.req_times = collections.defaultdict(collections.deque)
         self.tg_nonce = secrets.token_urlsafe(8)
         self.client_lock = threading.Condition()
@@ -347,11 +366,13 @@ class Gateway:
     def set_password_hash(self, h, by):
         self.set_setting("ui_password_hash", h)
         self.setup_code = None
+        self.sessions.clear()   # a new password ends every session the old one opened
         log(f"UI password set by {by}")
 
     def clear_password(self, by):
         self.set_setting("ui_password_hash", None)
         self.setup_code = None
+        self.sessions.clear()
         log(f"UI password cleared by {by}")
         self.announce_setup()
 
@@ -404,8 +425,9 @@ class Gateway:
         """{'id','name','user'} of the tailscale node behind a tailnet ip (its v4 and v6 map to the same id).
         Non-tailnet addresses, or a failed whois, give an ip-based identity (the failure is not cached)."""
         with self.node_lock:
-            if ip in self.node_cache:
-                return dict(self.node_cache[ip])
+            hit = self.node_cache.get(ip)
+            if hit and time.time() - hit[1] < NODE_CACHE_S:
+                return dict(hit[0])
         info = {"id": "ip:" + ip, "name": "", "user": ""}
         cache = True
         if in_tailnet(ip):
@@ -425,7 +447,7 @@ class Gateway:
                 log(f"whois {ip} failed: {e!r}")
         if cache:
             with self.node_lock:
-                self.node_cache[ip] = dict(info)
+                self.node_cache[ip] = (dict(info), time.time())
         return info
 
     def node_of(self, ip):
@@ -538,7 +560,7 @@ class Gateway:
                 + "\nThe call is on hold until you answer (30 min). Allow lets this node relay gh calls under the normal policy; it can never operate the UI."
                 + f"\n\n{link}")
         mid = self.notify("client", text, key="client:" + nid, min_interval=600,
-                          buttons=[[("✅ Allow", f"allowclient:{nid}:{nonce}"), ("🚫 Deny", f"denyclient:{nid}:{nonce}")]])
+                          buttons=[[("✅ Allow", f"allowclient:{nonce}"), ("🚫 Deny", f"denyclient:{nonce}")]])
         if mid:
             with self.client_lock:
                 self.client_msg[nid] = (mid, text)
@@ -590,7 +612,7 @@ class Gateway:
             send_frame(conn, F_ERR, "ghgate: no answer from the operator yet; the call was not run. Retry once the node is allowed\n".encode())
             send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
             return False
-        send_frame(conn, F_ERR, f"ghgate: node {st}" + (f" by {rec['decided_by']}" if rec.get("decided_by") else "") + "\n".encode())
+        send_frame(conn, F_ERR, (f"ghgate: node {st}" + (f" by {rec['decided_by']}" if rec.get("decided_by") else "") + "\n").encode())
         send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
         return False
 
@@ -602,7 +624,9 @@ class Gateway:
             self.db.commit()
 
     def insert_request(self, req, status, decision, reason):
-        stdin_store = None if req.get("stdin_sensitive") else zpack(req["stdin"])
+        # blocked and paused calls never run, so their stdin is not kept; the rest is capped (the run gets all of it)
+        keep = req["stdin"] if req.get("stdin") and status not in ("blocked", "paused") and not req.get("stdin_sensitive") else None
+        stdin_store = zpack(keep[:MAX_STORED_STDIN]) if keep else None
         with self.db_lock:
             cur = self.db.execute(
                 """INSERT INTO requests(created_at,status,decision,reason,op,kind,repo,argv,exec_argv,detail,source,host,hints,stdin,stdin_len,enc)
@@ -657,7 +681,7 @@ class Gateway:
             like = "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
             where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '!'" for c in self.SEARCH_COLS) + " OR id=?)")
             num = q.lstrip("#")
-            args += [like] * len(self.SEARCH_COLS) + [int(num) if num.isdigit() else -1]
+            args += [like] * len(self.SEARCH_COLS) + [int(num) if num.isdecimal() and num.isascii() and len(num) <= 9 else -1]
         sql = (" WHERE " + " AND ".join(where)) if where else ""
         with self.db_lock:
             total = self.db.execute(f"SELECT count(*) FROM requests{sql}", args).fetchone()[0]
@@ -753,9 +777,13 @@ class Gateway:
         q.append(now)
         return False
 
-    def pending_from(self, source):
+    def pending_from(self, nid):
         with self.runs_lock:
-            return sum(1 for r in self.runs.values() if r.status == "pending" and r.req["source"] == source)
+            return sum(1 for r in self.runs.values() if r.status == "pending" and r.req.get("node") == nid)
+
+    def owns(self, source, row):
+        """Whether the caller at `source` made the request `row` (same tailscale node, v4 and v6 alike)."""
+        return row["source"] == source or self.node_of(row["source"]) == self.node_of(source)
 
     def handle_client(self, conn):
         def fail(text, code=70):
@@ -768,20 +796,29 @@ class Gateway:
             msg = recv_msg(conn)
             if not isinstance(msg, dict):
                 raise ValueError("not an object")
-            argv = [str(a) for a in msg.get("argv", [])]
-            hints = {k: str(v) for k, v in (msg.get("hints") or {}).items()
+            if msg.get("v", 1) != 1:
+                raise ValueError("unsupported request version")
+            argv = msg.get("argv")
+            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+                raise ValueError("argv must be a list of strings")
+            if len(argv) > MAX_ARGV_ITEMS or sum(map(len, argv)) > MAX_ARGV_CHARS or any(len(a) > MAX_ARG_CHARS or "\x00" in a for a in argv):
+                raise ValueError("argv too long or contains NUL")
+            hints = msg.get("hints") or {}
+            if not isinstance(hints, dict):
+                raise ValueError("hints must be an object")
+            hints = {k: str(v) for k, v in hints.items()
                      if isinstance(k, str) and isinstance(v, (str, int, bool)) and len(str(v)) <= 300}
             stdin = base64.b64decode(msg["stdin"], validate=True) if msg.get("stdin") else None
-            wait_s = max(0, min(int(msg.get("wait") or 100), 3600))
-        except (ValueError, TypeError, binascii.Error, ConnectionError, struct.error) as e:
+            wait_s = max(0, min(int(msg.get("wait", 100)), 3600))
+        except Exception as e:
             return fail(f"bad request: {e}")
         if stdin is not None and len(stdin) > MAX_STDIN:
             return fail("stdin too large")
         source = str(msg.get("source") or "?")
         host = hints.get("host", "")[:80]
-        if self.rate_limited(source):
-            return fail(f"rate limit: more than {RATE_MAX} requests in {RATE_WINDOW_S // 60} minutes from {source}", EXIT_PENDING)
         nid, rec = self.client_record(source, host)
+        if self.rate_limited(nid):
+            return fail(f"rate limit: more than {RATE_MAX} requests in {RATE_WINDOW_S // 60} minutes from {nid}", EXIT_PENDING)
         is_meta = argv[:1] == ["ghgate"]
         if rec["status"] != "allowed" and not self.gate_client(conn, nid, argv):
             return
@@ -791,11 +828,11 @@ class Gateway:
 
         c = policy.classify(argv, hints, stdin)
         exec_argv = c.exec_argv or argv
-        req = {"argv": argv, "exec_argv": exec_argv, "argv_disp": policy.redact(argv),
-               "exec_disp": policy.redact(exec_argv), "op": c.op, "kind": c.kind,
-               "repo": c.repo, "detail": c.detail, "hints": hints, "stdin": stdin,
-               "stdin_sensitive": policy.stdin_sensitive(argv), "source": source, "host": host,
-               "classify_reason": c.reason}
+        req = {"argv": argv, "exec_argv": exec_argv, "argv_disp": [printable(a) for a in policy.redact(argv)],
+               "exec_disp": [printable(a) for a in policy.redact(exec_argv)], "op": c.op, "kind": c.kind,
+               "repo": c.repo, "repos": c.repos, "sensitive": c.sensitive, "detail": printable(c.detail),
+               "hints": hints, "stdin": stdin, "stdin_sensitive": policy.stdin_sensitive(argv, stdin),
+               "source": source, "node": nid, "host": host, "classify_reason": c.reason}
         if c.kind != policy.DENY:
             ferr = policy.check_files(argv, "/nonexistent")
             if ferr:
@@ -820,14 +857,14 @@ class Gateway:
             send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
             self.notify("blocked", f"🚫 <b>Blocked · #{rid}</b>\n\n{desc}\n<b>Why</b> {html.escape(why)}", key="blocked:" + req["op"], min_interval=60)
             return
-        if verdict == "approve" and self.pending_from(source) >= MAX_PENDING_PER_SOURCE:
-            return fail(f"{MAX_PENDING_PER_SOURCE} requests from {source} already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
-
-        rid = self.insert_request(req, "pending" if verdict == "approve" else "running",
-                                  "pending" if verdict == "approve" else "auto", why)
-        run = Run(rid, req)
-        with self.runs_lock:
-            self.runs[rid] = run
+        with self.admit_lock:
+            if verdict == "approve" and self.pending_from(nid) >= MAX_PENDING_PER_SOURCE:
+                return fail(f"{MAX_PENDING_PER_SOURCE} requests from this node already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
+            rid = self.insert_request(req, "pending" if verdict == "approve" else "running",
+                                      "pending" if verdict == "approve" else "auto", why)
+            run = Run(rid, req)
+            with self.runs_lock:
+                self.runs[rid] = run
         if verdict == "run":
             run.status = "running"
             run.decision = "auto"
@@ -840,6 +877,9 @@ class Gateway:
         send_frame(conn, F_ERR, f"ghgate: #{rid} needs approval ({why}). Waiting up to {wait_s}s; approve at {urls}\n".encode())
         ui = next((u for u in self.ui_urls if "[" not in u), self.ui_urls[0] if self.ui_urls else "")
         link = f'<a href="{html.escape(ui)}/#req-{rid}">Open in UI</a>' if ui else "UI not bound"
+        parts = self.command_parts(req)
+        for i, p in enumerate(parts):
+            self.notify("approval", f"<b>#{rid} · command, part {i + 1} of {len(parts)}</b>\n<pre>{html.escape(p)}</pre>")
         run.tg_text = (f"🔔 <b>Approval needed · #{rid}</b>\n\n{desc}\n<b>Why</b> {html.escape(why)}\n\n"
                        f"{link} · expires in {int(self.cfg.get('approval_timeout_s', 1800)) // 60} min")
         run.tg_msg = self.notify("approval", run.tg_text,
@@ -874,7 +914,14 @@ class Gateway:
                 if kind == F_EXIT:
                     return
             while True:
-                kind, data = q.get()
+                try:
+                    kind, data = q.get(timeout=5)
+                except queue.Empty:
+                    if q.dropped:
+                        send_frame(conn, F_ERR, b"ghgate: this reader fell too far behind and was dropped; gh ghgate wait <id> replays the stored output\n")
+                        send_frame(conn, F_EXIT, bytes([70]))
+                        return
+                    continue
                 send_frame(conn, kind, data)
                 if kind == F_EXIT:
                     return
@@ -883,11 +930,17 @@ class Gateway:
         finally:
             run.detach(q)
 
+    def command_parts(self, req):
+        """The command in Telegram-sized pieces when it does not fit one message, else []."""
+        cmd = "gh " + " ".join(shlex.quote(a) for a in req["exec_disp"])
+        return [cmd[i:i + 3000] for i in range(0, len(cmd), 3000)] if len(cmd) > 3000 else []
+
     def describe(self, req):
         """HTML body for Telegram: the exact (redacted) command that will run, then labelled facts."""
         cmd = "gh " + " ".join(shlex.quote(a) for a in req["exec_disp"])
         if len(cmd) > 3000:
-            cmd = cmd[:3000] + " …"
+            # never cut a command: a flag behind a long value must stay visible, so it goes in messages of its own
+            cmd = f"[{len(cmd)} characters: see the command messages right above, or the UI]"
         lines = [f"<pre>{html.escape(cmd)}</pre>",
                  f"<b>Repo</b> {html.escape(req['repo'] or 'unscoped')} · {html.escape(req['op'])}"]
         if req.get("detail"):
@@ -899,11 +952,12 @@ class Gateway:
             src += f" · {html.escape(req['hints']['branch'])}"
         lines.append(f"<b>From</b> {src}")
         if req.get("stdin"):
+            digest = hashlib.sha256(req["stdin"]).hexdigest()[:16]
             if req.get("stdin_sensitive"):
-                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B, secret, not shown")
+                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B, secret, not shown · sha256 {digest}")
             else:
-                preview = req["stdin"][:300].decode("utf-8", "replace")
-                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B\n<pre>{html.escape(preview)}{'…' if len(req['stdin']) > 300 else ''}</pre>")
+                preview = printable(req["stdin"][:300].decode("utf-8", "replace"))
+                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B · sha256 {digest}\n<pre>{html.escape(preview)}{'…' if len(req['stdin']) > 300 else ''}</pre>")
         return "\n".join(lines)
 
     # -- decisions --
@@ -918,6 +972,18 @@ class Gateway:
         if from_ip and not self.cfg.get("allow_self_approval"):
             if from_ip == run.req["source"] or self.node_of(from_ip) == self.node_of(run.req["source"]):
                 return False, "self-approval from the requesting host is not allowed"
+        # what was true at submission may not be any more
+        if self.paused:
+            return False, "the gateway is paused; resume it before approving"
+        if time.time() - run.created > int(self.cfg.get("approval_timeout_s", 1800)):
+            return False, "the request has expired"
+        if (self.clients.get(run.req.get("node") or "") or {}).get("status") != "allowed":
+            return False, "the requesting node is no longer allowed"
+        c = policy.Classification(run.req["kind"], run.req["op"], repo=run.req.get("repo"),
+                                  repos=run.req.get("repos") or [], sensitive=run.req.get("sensitive") or "")
+        verdict, why = policy.decide(c, self.policy())
+        if verdict == "blocked":
+            return False, f"the policy now blocks it: {why}"
         with run.lock:
             if run.status != "pending":
                 return False, f"request is {run.status}"
@@ -954,7 +1020,7 @@ class Gateway:
         run = self.get_run(rid)
         if not run:
             return False, "not an active request"
-        if source is not None and run.req["source"] != source:
+        if source is not None and run.req.get("node") != self.node_of(source):
             return False, "not your request"
         with run.lock:
             if run.status != "pending":
@@ -1029,7 +1095,7 @@ class Gateway:
         }
         if hints.get("tty") in ("1", "True", "true"):
             cols = hints.get("cols") or "120"
-            env["GH_FORCE_TTY"] = cols if cols.isdigit() and len(cols) <= 4 else "120"
+            env["GH_FORCE_TTY"] = cols if cols.isdecimal() and cols.isascii() and 0 < int(cols) <= 9999 else "120"
             env["CLICOLOR_FORCE"] = "1"
             env["TERM"] = "xterm-256color"
         else:
@@ -1040,11 +1106,14 @@ class Gateway:
         req = run.req
         rid = run.id
         start = time.time()
-        tmp = tempfile.mkdtemp(prefix=f"ghgate-{rid}-")
+        tmp = None
         try:
+            tmp = tempfile.mkdtemp(prefix=f"ghgate-{rid}-")
             os.chmod(tmp, 0o700)
             hints = req["hints"]
-            repo = policy._norm_repo(hints.get("repo")) if hints.get("repo") else None
+            # gh resolves the repository from this remote when argv names none, so it is the one the policy
+            # judged, never the client's hint on its own
+            repo = policy._norm_repo(req["repo"]) if req.get("repo") else None
             branch = hints.get("branch") if hints.get("branch") and policy.BRANCH_RE.match(hints["branch"]) else None
             git_env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
             if repo:
@@ -1074,12 +1143,16 @@ class Gateway:
             t2 = threading.Thread(target=pump, args=(proc.stderr, F_ERR), daemon=True)
             t1.start()
             t2.start()
-            try:
-                if req["stdin"]:
-                    proc.stdin.write(req["stdin"])
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
+            def feed():
+                # on its own thread: a command that never reads a large stdin must not stop the timeout below
+                try:
+                    if req["stdin"]:
+                        proc.stdin.write(req["stdin"])
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+
+            threading.Thread(target=feed, daemon=True).start()
             try:
                 code = proc.wait(timeout=EXEC_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -1089,6 +1162,8 @@ class Gateway:
                     proc.kill()
                 code = 124
                 run.emit(F_ERR, b"ghgate: command timed out\n")
+            if code < 0:
+                code = 128 - code   # killed by a signal: the shell convention, and a byte
             t1.join(5)
             t2.join(5)
             self._finish(run, code, start, "")
@@ -1096,7 +1171,8 @@ class Gateway:
             run.emit(F_ERR, f"ghgate: execution failed: {e}\n".encode())
             self._finish(run, 70, start, str(e))
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     def _finish(self, run, code, start, note):
         run.finish(code)
@@ -1121,7 +1197,7 @@ class Gateway:
         sub = args[0] if args else "status"
         if sub == "status":
             info = self.setting("paused_info") or {}
-            pend = [r for r in self.rows(100, "pending")]
+            pend = [r for r in self.rows(100, "pending") if self.owns(source, r)]
             out(f"gateway: {'PAUSED' if self.paused else 'active'}" + (f" (by {info.get('by')} {info.get('reason','')})" if self.paused else "") + "\n")
             out(f"account: {self.account or '?'}\npending: {len(pend)}\nui: {' '.join(self.ui_urls)}\n")
             pol = self.policy()
@@ -1132,8 +1208,8 @@ class Gateway:
                 out(f"  #{r['id']} pending: {r['cmdline']}\n")
             return done()
         if sub == "list":
-            n = min(int(args[1]), 500) if len(args) > 1 and args[1].isdigit() else 20
-            for r in reversed(self.rows(n)):
+            n = min(int(args[1]), 500) if len(args) > 1 and args[1].isdecimal() and args[1].isascii() and len(args[1]) <= 4 else 20
+            for r in reversed([r for r in self.rows(1000) if self.owns(source, r)][:n]):
                 ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
                 ec = "" if r["exit_code"] is None else f" exit={r['exit_code']}"
                 out(f"#{r['id']:<5} {ts} {r['status']:<9} {r['decision'] or '':<9}{ec:<9} {r['repo'] or '-':<32} {r['cmdline'][:100]}\n")
@@ -1145,10 +1221,13 @@ class Gateway:
                 send_frame(conn, F_ERR, f"ghgate: #{rid}: {why}\n".encode())
                 return done(0 if ok else 1)
             run = self.get_run(rid)
+            if run and run.req.get("node") != self.node_of(source):
+                send_frame(conn, F_ERR, f"ghgate: #{rid} is not your request\n".encode())
+                return done(EXIT_BLOCKED)
             if sub == "show" or (sub == "wait" and run is None):
                 r = self.row(rid)
-                if not r:
-                    send_frame(conn, F_ERR, f"ghgate: no request #{rid}\n".encode())
+                if not r or not self.owns(source, r):
+                    send_frame(conn, F_ERR, f"ghgate: no request #{rid} of yours\n".encode())
                     return done(1)
                 if sub == "show":
                     out(f"#{r['id']} {r['status']} decision={r['decision']} by={r['decided_by']} op={r['op']} repo={r['repo']} exit={r['exit_code']}\n{r['reason'] or ''}\n$ gh {' '.join(shlex.quote(a) for a in json.loads(r['exec_argv'] or r['argv']))}\n")
@@ -1166,7 +1245,7 @@ class Gateway:
                     off += 5 + n
                 if r["output_truncated"]:
                     send_frame(conn, F_ERR, b"ghgate: [stored output was truncated]\n")
-                return done(r["exit_code"] or 0)
+                return done((r["exit_code"] or 0) & 0xFF)
             # wait on an active run
             deadline = time.time() + 3600
             with run.lock:
@@ -1233,7 +1312,7 @@ class Gateway:
         res = self.tg_api("sendMessage", **params)
         if res and not res.get("ok") and res.get("error_code") == 400:
             # HTML did not parse or the text is too long: deliver it plain rather than not at all
-            params["text"] = re.sub(r"<[^>]+>", "", html.unescape(text))[:4000]
+            params["text"] = html.unescape(re.sub(r"<[^>]+>", "", text))[:4000]   # tags first, then entities: a literal <x> in a command survives
             params.pop("parse_mode", None)
             params.pop("reply_to_message_id", None)
             res = self.tg_api("sendMessage", **params)
@@ -1280,13 +1359,16 @@ class Gateway:
     def tg_action(self, data, by):
         """Apply a button press. Buttons carry the request nonce so a forged or stale button does nothing."""
         parts = data.split(":")
-        if parts[0] in ("allowclient", "denyclient") and len(parts) >= 3:
-            nid, nonce = ":".join(parts[1:-1]), parts[-1]
+        if parts[0] in ("allowclient", "denyclient") and len(parts) == 2:
+            # the nonce alone names the node (a node id does not fit Telegram's 64-byte callback data);
+            # taking it out under the lock makes the first press the only one that counts
             with self.client_lock:
-                expected = self.client_nonce.get(nid)
-            if not expected or not hmac.compare_digest(expected, nonce):
-                log(f"telegram: client button nonce mismatch for {nid} from {by}")
-                return False, "button does not match a waiting node (stale or forged)"
+                nid = next((k for k, v in self.client_nonce.items() if hmac.compare_digest(v, parts[1])), None)
+                if nid:
+                    self.client_nonce.pop(nid, None)
+            if not nid:
+                log(f"telegram: client button nonce mismatch from {by}")
+                return False, "button does not match a waiting node (stale, forged or already answered)"
             return self.decide_client(nid, parts[0] == "allowclient", by)
         if parts[0] in ("approve", "deny") and len(parts) == 3 and parts[1].isdigit():
             run = self.get_run(int(parts[1]))
@@ -1303,20 +1385,32 @@ class Gateway:
             return True, "gateway " + ("paused" if parts[0] == "pause" else "resumed")
         return False, "unknown action"
 
-    def tg_poll_loop(self):
+    def tg_approvers(self):
+        """Telegram user ids whose button presses count, from the current config (a private chat's id is its user's)."""
         tg = self.cfg.get("telegram") or {}
-        if not tg.get("bot_token") or not tg.get("actions", True):
-            return
         approvers = set(str(x) for x in (tg.get("approver_ids") or []))
-        if not approvers and str(tg.get("chat_id", "")).lstrip("-").isdigit() and not str(tg["chat_id"]).startswith("-"):
-            approvers = {str(tg["chat_id"])}
-        if not approvers:
-            log("telegram actions disabled: no approver_ids and chat is not a private chat")
-            return
+        chat = str(tg.get("chat_id", ""))
+        if not approvers and chat.isdigit():
+            approvers = {chat}
+        return approvers
+
+    def tg_poll_loop(self):
         offset = None
-        self.tg_api("deleteWebhook")
-        log(f"telegram: polling for button presses, approvers={sorted(approvers)}")
+        state = None
         while True:
+            # read the config every round, so `ghgatectl reload` changes the bot, the chat and the approvers
+            tg = self.cfg.get("telegram") or {}
+            approvers = self.tg_approvers()
+            if not tg.get("bot_token") or not tg.get("actions", True) or not approvers:
+                if state != "off":
+                    log("telegram actions off: no bot token, actions disabled, or a group chat without approver_ids")
+                    state = "off"
+                time.sleep(10)
+                continue
+            if state != "on":
+                self.tg_api("deleteWebhook")
+                log(f"telegram: polling for button presses, approvers={sorted(approvers)}")
+                state = "on"
             params = {"timeout": 50, "allowed_updates": ["callback_query"]}
             if offset is not None:
                 params["offset"] = offset
@@ -1332,9 +1426,10 @@ class Gateway:
                 uid = str(cq.get("from", {}).get("id"))
                 who = cq.get("from", {}).get("username") or cq.get("from", {}).get("first_name") or uid
                 data = str(cq.get("data", ""))[:64]
-                if uid not in approvers:
+                chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
+                if uid not in approvers or chat != str(tg.get("chat_id", "")):
                     self.tg_api("answerCallbackQuery", callback_query_id=cq["id"], text="not allowed", show_alert=True)
-                    log(f"telegram: ignored callback from {uid} ({who}): {data}")
+                    log(f"telegram: ignored callback from {uid} ({who}) in chat {chat}: {data}")
                     continue
                 try:
                     ok, why = self.tg_action(data, f"telegram:{who}")
@@ -1617,8 +1712,13 @@ class UIHandler(BaseHTTPRequestHandler):
             return False, "forbidden"
         if not (a.is_loopback or in_tailnet(ip)):
             return False, "forbidden"
-        if not self.gw.cfg.get("allow_self_approval") and self.gw.is_client_node(ip):
-            return False, "this host is a gh client of the gateway, not an operator"
+        if not self.gw.cfg.get("allow_self_approval"):
+            nid = self.gw.node_of(ip)
+            if nid in self.gw.clients:
+                return False, "this host is a gh client of the gateway, not an operator"
+            if in_tailnet(ip) and nid.startswith("ip:"):
+                # without the node identity a gh client could not be told apart from an operator: fail closed
+                return False, "tailscale node identity unavailable for this address right now; retry"
         return True, ""
 
     def do_GET(self):
@@ -1682,7 +1782,7 @@ class UIHandler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self._json(400, {"error": "bad length"})
-        if n > 1_000_000:
+        if n < 0 or n > 1_000_000:
             return self._json(413, {"error": "too large"})
         try:
             body = json.loads(self.rfile.read(n).decode() or "{}")
@@ -1693,50 +1793,56 @@ class UIHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         ip = self.client_ip()
         if path in ("/api/login", "/api/setup"):
-            now = time.time()
-            fails = [t for t in self.gw.login_fail.get(ip, []) if now - t < 600]
-            total = sum(1 for ts in self.gw.login_fail.values() for t in ts if now - t < 600)
-            if len(fails) >= 8 or total >= 30:
-                return self._json(429, {"error": "too many attempts, wait 10 minutes"})
-            stored = self.gw.password_hash()
-            password = str(body.get("password", ""))[:256]
-            if path == "/api/setup":
-                if stored:
-                    return self._json(409, {"error": "a password is already set; log in"})
-                code = str(body.get("code", "")).strip().upper()[:32]
-                expected = self.gw.announce_setup() or ""
-                if not code or not hmac.compare_digest(code, expected):
-                    fails.append(now)
-                    self.gw.login_fail[ip] = fails
-                    log(f"ui setup: wrong setup code from {ip} ({self.gw.node_of(ip)})")
-                    self.gw.notify("setup", f"⚠️ <b>Wrong UI setup code</b> from {html.escape(ip)} ({html.escape(self.gw.node_of(ip))})",
-                                   key="setup-fail", min_interval=600)
-                    time.sleep(1)
-                    return self._json(401, {"error": "wrong setup code"})
-                if len(password) < 8:
-                    return self._json(400, {"error": "password needs at least 8 characters"})
-                self.gw.set_password_hash(hash_password(password), f"ui:{ip}")
-                self.gw.notify("setup", f"🔑 <b>UI password set</b> from {html.escape(ip)} ({html.escape(self.gw.node_of(ip))})")
-            elif not stored or not verify_password(password, stored):
-                fails.append(now)
-                self.gw.login_fail[ip] = fails
-                time.sleep(1)
-                return self._json(401, {"error": "wrong password"})
-            self.gw.login_fail.pop(ip, None)
-            tok = secrets.token_urlsafe(32)
-            self.gw.sessions[tok] = {"ip": ip, "exp": now + 12 * 3600}
-            log(f"ui login from {ip} ({self.gw.node_of(ip)})")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Set-Cookie", f"ghgate={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={12 * 3600}")
-            for k, v in SECURITY_HEADERS.items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
-            return
+            with self.gw.login_lock:   # attempts are counted and verified one at a time
+                return self.auth_post(path, body, ip)
         s = self.session()
         if not s:
             return self._json(401, {"error": "login required"})
+        return self.admin_post(path, body, ip)
+
+    def auth_post(self, path, body, ip):
+        now = time.time()
+        fails = [t for t in self.gw.login_fail.get(ip, []) if now - t < 600]
+        total = sum(1 for ts in self.gw.login_fail.values() for t in ts if now - t < 600)
+        if len(fails) >= 8 or total >= 30:
+            return self._json(429, {"error": "too many attempts, wait 10 minutes"})
+        # the attempt counts from here, whatever happens to it
+        fails.append(now)
+        self.gw.login_fail[ip] = fails
+        stored = self.gw.password_hash()
+        password = str(body.get("password", ""))[:256]
+        if path == "/api/setup":
+            if stored:
+                return self._json(409, {"error": "a password is already set; log in"})
+            code = str(body.get("code", "")).strip().upper()[:32]
+            expected = self.gw.announce_setup() or ""
+            if not code or not hmac.compare_digest(code, expected):
+                log(f"ui setup: wrong setup code from {ip} ({self.gw.node_of(ip)})")
+                self.gw.notify("setup", f"⚠️ <b>Wrong UI setup code</b> from {html.escape(ip)} ({html.escape(self.gw.node_of(ip))})",
+                               key="setup-fail", min_interval=600)
+                time.sleep(1)
+                return self._json(401, {"error": "wrong setup code"})
+            if len(password) < 8:
+                return self._json(400, {"error": "password needs at least 8 characters"})
+            self.gw.set_password_hash(hash_password(password), f"ui:{ip}")
+            self.gw.notify("setup", f"🔑 <b>UI password set</b> from {html.escape(ip)} ({html.escape(self.gw.node_of(ip))})")
+        elif not stored or not verify_password(password, stored):
+            time.sleep(1)
+            return self._json(401, {"error": "wrong password"})
+        self.gw.login_fail.pop(ip, None)
+        tok = secrets.token_urlsafe(32)
+        self.gw.sessions[tok] = {"ip": ip, "exp": now + 12 * 3600}
+        log(f"ui login from {ip} ({self.gw.node_of(ip)})")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Set-Cookie", f"ghgate={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={12 * 3600}")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+        return
+
+    def admin_post(self, path, body, ip):
         by = f"ui:{ip}"
         if path == "/api/logout":
             c = http_cookies.SimpleCookie(self.headers.get("Cookie", ""))

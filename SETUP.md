@@ -183,7 +183,7 @@ The first call from a new tailnet node is **held** (up to `approval_timeout_s`) 
 ### 5. Using it
 Exit codes:
 
-- `75`: pending approval, gateway paused, or rate-limited. The request stays pending and runs when approved.
+- `75`: pending approval (the request stays pending and runs when approved: `gh ghgate wait <id>`), or rejected for now because the gateway is paused or the client is rate-limited (nothing is queued; retry later).
 - `77`: blocked (policy, hard block, or denied node)
 - `255` from ssh: the VM is down, tailscale is off, or the key was rejected
 

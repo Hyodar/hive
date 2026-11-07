@@ -7,12 +7,14 @@ stdin (if requested) is read to EOF and forwarded. Output frames are written to 
 import base64
 import json
 import os
+import signal
 import socket
 import struct
 import sys
 
 SOCK = "/run/ghgate/client.sock"
 MAX_STDIN = 8 * 1024 * 1024
+STDIN_DEADLINE_S = 300   # a client that never closes stdin may not hold a relay process forever
 
 
 def die(msg, code=70):
@@ -34,7 +36,10 @@ def main():
     conn_info = os.environ.get("SSH_CONNECTION", "").split()
     req["source"] = conn_info[0] if conn_info else "?"
     if req.get("stdin"):
+        signal.signal(signal.SIGALRM, lambda *_: die(f"stdin not closed within {STDIN_DEADLINE_S} s", 65))
+        signal.alarm(STDIN_DEADLINE_S)
         data = sys.stdin.buffer.read(MAX_STDIN + 1)
+        signal.alarm(0)
         if len(data) > MAX_STDIN:
             die("stdin larger than 8 MiB", 65)
         req["stdin"] = base64.b64encode(data).decode()

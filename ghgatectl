@@ -40,11 +40,17 @@ def call(op, **kw):
         sys.exit(f"ghgated not reachable: {e} (are you root, or in group ghgate?)")
     body = json.dumps({"op": op, "by": f"ctl:{os.environ.get('SUDO_USER') or getpass.getuser()}", **kw}).encode()
     s.sendall(struct.pack("!I", len(body)) + body)
-    (n,) = struct.unpack("!I", s.recv(4))
-    buf = b""
-    while len(buf) < n:
-        buf += s.recv(n - len(buf))
-    res = json.loads(buf)
+
+    def readn(k):
+        buf = b""
+        while len(buf) < k:
+            chunk = s.recv(k - len(buf))
+            if not chunk:
+                sys.exit("ghgated closed the connection before answering")
+            buf += chunk
+        return buf
+    (n,) = struct.unpack("!I", readn(4))
+    res = json.loads(readn(n))
     if "error" in res:
         sys.exit(f"error: {res['error']}")
     return res
@@ -117,7 +123,9 @@ def main(argv):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
                 json.dump(pol, f, indent=2, sort_keys=True)
                 path = f.name
-            subprocess.call([os.environ.get("EDITOR", "nano"), path])
+            if subprocess.call([os.environ.get("EDITOR", "nano"), path]) != 0:
+                os.unlink(path)
+                sys.exit("editor exited with an error; policy unchanged")
             with open(path) as f:
                 new = json.load(f)
             os.unlink(path)
