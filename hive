@@ -5,17 +5,17 @@ set -euo pipefail
 if [ -z "${HIVE_DIR:-}" ]; then
     if [ -d "$HOME/.hive" ] || [ ! -d /etc/hive ]; then HIVE_DIR="$HOME/.hive"; else HIVE_DIR=/etc/hive; fi
 fi
-# Tools: installed copy > recorded source repo > next to this script
-if [ -d "$HIVE_DIR/tools" ]; then
-    HIVE_TOOLS="$HIVE_DIR/tools"
+# CLI scripts: installed copy > recorded source repo > next to this script
+if [ -d "$HIVE_DIR/cli" ]; then
+    HIVE_CLI="$HIVE_DIR/cli"
 elif [ -f "$HIVE_DIR/.source_repo" ]; then
-    HIVE_TOOLS="$(cat "$HIVE_DIR/.source_repo")/tools"
+    HIVE_CLI="$(cat "$HIVE_DIR/.source_repo")/cli"
 else
-    HIVE_TOOLS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/tools"
+    HIVE_CLI="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/cli"
 fi
-export HIVE_DIR HIVE_TOOLS
-# shellcheck source=tools/hive/lib.sh
-source "$HIVE_TOOLS/hive/lib.sh"
+export HIVE_DIR HIVE_CLI
+# shellcheck source=cli/lib.sh
+source "$HIVE_CLI/lib.sh"
 
 show_help() {
     echo -e "${CYAN}hive${NC} - AI agent workers behind a GitHub gate"
@@ -62,7 +62,7 @@ General:
 USAGE
 }
 
-# Run repo-send/repo-fetch with the worker name resolved to its ssh host, exporting the
+# Run repo send/fetch with the worker name resolved to its ssh host, exporting the
 # worker name (registry) and its ssh identity.
 repo_transfer() {
     local sub="$1"; shift
@@ -85,7 +85,7 @@ repo_transfer() {
                 fi ;;
         esac
     done
-    exec bash "$HIVE_TOOLS/repo/repo-$sub" "${args[@]}"
+    exec bash "$HIVE_CLI/repo/$sub" "${args[@]}"
 }
 
 repo_ssh() {
@@ -93,8 +93,8 @@ repo_ssh() {
     [ -n "$worker" ] || die "Usage: hive repo ssh <worker> [repo_name]"
     root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git repository"
     if [ -z "$repo_name" ]; then
-        # shellcheck source=tools/repo/repo-registry.sh
-        source "$HIVE_TOOLS/repo/repo-registry.sh"
+        # shellcheck source=cli/repo/registry.sh
+        source "$HIVE_CLI/repo/registry.sh"
         if ensure_workers_file 2>/dev/null; then
             repo_name=$(lookup_worker_repo_by_path "$worker" "$root")
         fi
@@ -118,17 +118,17 @@ CMD="${1:-help}"
 shift || true
 
 case "$CMD" in
-    init) exec bash "$HIVE_TOOLS/hive/init.sh" "$@" ;;
-    worker) exec bash "$HIVE_TOOLS/hive/worker.sh" "$@" ;;
-    gate) exec bash "$HIVE_TOOLS/gate/gate.sh" "$@" ;;
+    init) exec bash "$HIVE_CLI/init.sh" "$@" ;;
+    worker) exec bash "$HIVE_CLI/worker.sh" "$@" ;;
+    gate) exec bash "$HIVE_CLI/gate.sh" "$@" ;;
     repo)
         SUBCMD="${1:-}"
         shift || true
         case "$SUBCMD" in
-            add|ls|list|rm|remove) exec bash "$HIVE_TOOLS/repo/repo-registry.sh" "$SUBCMD" "$@" ;;
+            add|ls|list|rm|remove) exec bash "$HIVE_CLI/repo/registry.sh" "$SUBCMD" "$@" ;;
             send|fetch) repo_transfer "$SUBCMD" "$@" ;;
-            apply) exec bash "$HIVE_TOOLS/repo/repo-apply" "$@" ;;
-            accept) exec bash "$HIVE_TOOLS/repo/repo-accept" "$@" ;;
+            apply) exec bash "$HIVE_CLI/repo/apply" "$@" ;;
+            accept) exec bash "$HIVE_CLI/repo/accept" "$@" ;;
             ssh) repo_ssh "$@" ;;
             help|--help|-h|"") show_help ;;
             *) die "Unknown repo command: $SUBCMD (see 'hive help')" ;;

@@ -30,6 +30,10 @@ Each enrolled worker gets an SSH signing key that only the gate holds. `gh ghgat
 
 `hive-record` wraps `xclaude`, `xcodex` and `xamp` in `script(1)` with timing, a command log fed by a Claude Code PreToolUse hook and by the gh shim, compression and a 2 GiB budget; `hive worker logs` ships finished sessions through the manager into root-only `/var/lib/hive-logs/<worker>/` on the gate. `hive repo fetch` lands branches only in `refs/hive/incoming/<worker>/<branch>` (no hooks, fsck on, size cap) and reports commits, diff stat, whether the branch still builds on what was last sent (`repo send` now records it) and which commits have gate receipts; `hive repo accept` fast-forwards or creates a branch and never overwrites. The web UI's first section is an inbox of waiting, unknown, denied and expired requests grouped by worker, with suspend/resume per worker, reconcile/retry for unknown outcomes, and the receipt with its verification shown in a request's details.
 
+## Phase 4: layout by role
+
+The tree is now split by where things run: `hive` and `cli/` (with `cli/repo/` for repository transfer) on the manager, `gate/` for the gate with the daemon as the `ghgate` package and its entry points, UI and system files in `gate/bin/`, `gate/ui/` and `gate/etc/`, `worker/` for everything `worker/install.sh` puts on a worker, and `tests/gate/` and `tests/cli/` for the suites. Files moved with `git mv`, so history follows them. On the gate the package installs to `/usr/local/lib/ghgate/ghgate/`, the entry points to `/usr/local/lib/ghgate/bin/` and `/usr/local/bin/ghgatectl` becomes a symlink; on workers the CLI copy moves from `/etc/hive/tools` to `/etc/hive/cli`. Both installers remove what the old layout left behind.
+
 ## What is left
 
 Nothing here has run on a real gate or worker: the suites run the daemon in-process with gh, Telegram and tailscale replaced, the Bash scripts against a fake ssh, and pushes against real git with a local remote in place of GitHub. The first real run should be a throwaway worker against a test repository, in this order: `hive gate init` on a fresh VM (the nftables files passed `nft -c` syntax checks only), `hive gate use`, `hive worker setup`, a read, an approved write, a `gh ghgate push`, `hive worker suspend`, `hive gate verify`.
@@ -43,10 +47,10 @@ The UI layout and the Telegram messages have not been seen on a phone. Tailscale
 - The quick-ssh key cannot be the caller identity: its private half lives on the manager. Each worker generates its own caller key instead.
 - The notify endpoint is the existing relay with a `type: notify` request rather than a new HTTP port: it is already authenticated by the worker key and firewalled to the tailnet.
 - Unenrolled keys (for example the pre-hive client machine) appear as `key:<fingerprint>` and are held like a new worker; records from the node-identified daemon are kept only so those nodes stay off the UI.
-- `install-worker.sh` no longer receives the gate address; `hive worker enroll` writes the ssh config, so pointing workers at a moved gate is one command.
+- The worker installer no longer receives the gate address; `hive worker enroll` writes the ssh config, so pointing workers at a moved gate is one command.
 - The worker-side copy of the hive repo moved from `~/agent-setup` to `~/hive`.
 - `gate/SETUP.md` became `docs/gate.md`; `gate/README.md` stays the daemon's technical reference without host-specific addresses. `gate/bob-etc/` is now `gate/etc/`. The shipped `policy.json` no longer lists real repositories and defaults to approval for reads and writes.
-- Tests: `python3 -m pytest gate tests` (the CLI tests run the Bash scripts against a fake ssh). Shared helpers live in `gate/gatekit.py` and `tests/clikit.py`.
+- Tests: `python3 -m pytest` from the repository root (the CLI tests run the Bash scripts against a fake ssh). Shared helpers live in `tests/gate/gatekit.py` and `tests/cli/clikit.py`.
 - Typed operations drop commands the old classifier relayed: secrets, variables, gists, projects, caches, rulesets, `issue transfer`, `label clone`, and `gh api` beyond the named shapes (six common GET shapes ship by default). Agents that need them get a clear refusal; adding an operation means a table entry in `ops.py` and a test.
 - PR and issue writes must name their target by number or URL, so the gate can bind the PR head; `pr create` needs `--title` and `--body`/`--body-file` because nothing is filled from local commits on the gate.
 - The pinned gh release is 2.87 because that is the gh the tables were checked against here. bob runs gh 2.103.3, so the deployed gate would refuse every operation until `check_gh_flags.py` is run against 2.103 and `ops.GH_VERSION` moves (or bob's gh is pinned to 2.87).
@@ -61,4 +65,6 @@ The UI layout and the Telegram messages have not been seen on a phone. Tailscale
 - Pushes only fast-forward; there is no force push through the gate.
 - The audit log is not pruned with the requests (entries are small and the chain must stay whole); `hive gate verify` checks every entry with one ssh-keygen call each, which takes a few seconds per thousand entries.
 - Session recordings are written by the agent's own user, so an agent with root can edit them before they are shipped; shipping them often is the protection. Input keystrokes are not recorded, only terminal output.
+- `ghgate_client.py` is the ssh forced command of the gate's relay account, not a worker program, so it sits in `gate/bin/` rather than `worker/bin/`. `gate/bin/` also gains `ghgated` and `hive_verify`, small entry points that put the package on `sys.path` themselves: `python3 -I` ignores `PYTHONPATH` and the working directory, and the unit keeps both `-I` and `/var/lib/ghgate` as its working directory.
+- The account switchers' standalone `install.sh` scripts, which downloaded the scripts from their old paths on GitHub, are gone; worker setup installs both switchers.
 - The UI was changed without a browser at hand here: `node --check` passes and the handlers are covered by the daemon tests, but the layout has not been looked at.

@@ -1,4 +1,6 @@
 __pycache__/
 *.pyc
+*.bak
 .pytest_cache/
 .hypothesis/
+.venv/

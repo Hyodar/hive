@@ -1,11 +1,16 @@
 # ghgate: the hive gate daemon
 
-Every `gh` call on a hive worker goes through `/usr/local/bin/gh`, which ships the argv (plus local git context: origin repo and branch) over ssh to `ghclient@<gate>` with the worker's own caller key and a forced command. `ghgated` on the gate classifies the call, applies the policy, asks for approval when needed, runs `gh` with the token stored there and streams the output back. Installation and day-to-day operation are in [docs/gate.md](../docs/gate.md); this file is the technical reference.
+Every `gh` call on a hive worker goes through `/usr/local/bin/gh`, which ships the argv (plus local git context: origin repo and branch) over ssh to `ghclient@<gate>` with the worker's own caller key and a forced command. `ghgated` (the `ghgate` package) on the gate classifies the call, applies the policy, asks for approval when needed, runs `gh` with the token stored there and streams the output back. Installation and day-to-day operation are in [docs/gate.md](../docs/gate.md); this file is the technical reference.
+
+## Layout in the repository
+`ghgate/` is the Python package (`daemon.py`, `ops.py`, `policy.py`, `store.py`, `signing.py`, `gitpush.py`, `verify.py`), `bin/` holds the entry points (`ghgated`, `ghgatectl`, `ghgate_shell`, the `ghgate_client.py` relay, `hive_verify`, `check_gh_flags.py`), `ui/` the web UI and `etc/` the systemd units, sshd drop-in, nftables ruleset, system settings and the shipped `config.json`, `policy.json` and `gh-config.yml`. Each entry point puts its parent directory on `sys.path` and imports the package from there, so the same files run from a checkout and from the install; the tests live in `tests/gate/`.
 
 ## Layout on the gate
-- `/usr/local/lib/ghgate/{ghgated.py,ops.py,policy.py,store.py,ghgate_client.py,ghgate_shell,ui.*}`: daemon, operation parser, policy, request store, ssh forced command, ghclient login shell, UI
+- `/usr/local/lib/ghgate/ghgate/*.py`: the package (daemon, operation parser, policy, request store, signing, push mirror, verifier)
+- `/usr/local/lib/ghgate/bin/`: `ghgated` (run by `ghgate.service` as `python3 -I`), `ghgate_client.py` (ssh forced command), `ghgate_shell` (ghclient login shell), `ghgatectl`, `hive_verify`, `check_gh_flags.py`
+- `/usr/local/lib/ghgate/ui/`: the web UI
 - `ghgate-suspend.path`/`.service`: loads suspended workers' addresses into nftables when `suspended.json` changes
-- `/usr/local/bin/ghgatectl`: operator CLI (root), also driven by `hive gate` from the manager
+- `/usr/local/bin/ghgatectl`: symlink to the operator CLI (root), also driven by `hive gate` from the manager
 - `/etc/ghgate/config.json`: UI port/bind, approval timeout, retention, Telegram bot (root:ghgate 0640)
 - `/etc/ssh/ghgate_authorized_keys`: one `restrict,command=...` line per enrolled worker key (`hive-worker:<name>`), written by `ghgatectl enroll|revoke`
 - `/etc/ssh/sshd_config.d/10-ghgate.conf`: hardened sshd (key only, ed25519 host key, modern algorithms, root and ghclient from the tailnet only, ghclient forced command with `ExposeAuthInfo`)
@@ -44,10 +49,10 @@ Every `gh` call on a hive worker goes through `/usr/local/bin/gh`, which ships t
 ## Pushes, receipts and the audit log
 - `gh ghgate push [--branch B] [--tag T]` on a worker asks the gate for the upstream refs (`git-ls-remote`, a read the policy judges), bundles only the commits GitHub lacks and sends a `git-push` request with the bundle. The gate fetches every upstream branch into its mirror, unbundles, refuses anything that is not a fast-forward, and rewrites each new commit with the same tree, author, date and message, the configured committer (`signing` in config.json) and an SSH signature by the worker's key; GitHub shows "Verified" once that key is added to the account as a signing key (`hive gate signing-key <worker>`) and the committer email is one of its verified addresses. The approval message shows the commit count, diff stat and new head computed by the gate, and the push goes out with `--force-with-lease` on the tip the approval saw
 - every write that runs gets a receipt (worker, caller, operation, repository, policy version, request digest, approver, times, result; for pushes the old-to-new commit map) signed with the gate key, stored with the request and exported by `hive gate receipt <id>`
-- every request, state change, caller decision, policy change and pause goes into an append-only audit table: each entry's hash covers the previous one and is signed with the gate key. `hive gate verify` exports it and checks the chain and every signature on the manager against the key `hive gate use` pinned (`gate/hive_verify.py`)
+- every request, state change, caller decision, policy change and pause goes into an append-only audit table: each entry's hash covers the previous one and is signed with the gate key. `hive gate verify` exports it and checks the chain and every signature on the manager against the key `hive gate use` pinned (`gate/bin/hive_verify`, `ghgate.verify`)
 
 ## Security model
-The audits below were of the free-form classifier that typed operations replaced; their regression cases live on in `test_ops.py` and `test_daemon.py`.
+The audits below were of the free-form classifier that typed operations replaced; their regression cases live on in `tests/gate/test_ops.py` and `tests/gate/test_daemon.py`.
 
 ### Audits of the earlier classifier (2026-11-06, 2026-11-07)
 Threat: a worker (where the agent runs with root) is compromised or misbehaves. It must not be able to perform a write GitHub operation the operator did not approve, read the token, or approve its own requests.
@@ -59,7 +64,7 @@ Threat: a worker (where the agent runs with root) is compromised or misbehaves. 
 - sshd: publickey only, ed25519 host key, chacha20/aes-gcm, mlkem/curve25519 kex, MaxAuthTries 3, no forwarding, `AllowUsers` tailnet only. ghclient: root-owned empty home, login shell that only execs the relay, locked password, no network.
 
 ## Reinstall / update
-Rerun `sudo hive gate init` from an updated checkout on the gate: `install.sh` never overwrites config.json, policy.json or the gh config, and restarts the daemon. Logs: `journalctl -u ghgate -f`. Tests: `python3 -m pytest gate/` from the repository root (the daemon tests run the daemon in-process with gh, Telegram and tailscale replaced; nothing listens on a port and no process is started).
+Rerun `sudo hive gate init` from an updated checkout on the gate: `install.sh` never overwrites config.json, policy.json or the gh config, and restarts the daemon. Logs: `journalctl -u ghgate -f`. Tests: `python3 -m pytest tests/gate` from the repository root (the daemon tests run the daemon in-process with gh, Telegram and tailscale replaced; nothing listens on a port and no process is started).
 
 ## Network notes
 - The gate should have no public inbound at all: nftables admits only tailscale0, and a provider firewall in front of it should allow only Tailscale's UDP port.

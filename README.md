@@ -14,4 +14,4 @@ hive gate allow <name>                              # let the worker's gh calls 
 hive repo send <name>                               # from inside a repository
 ```
 
-Details: [gate](docs/gate.md), [workers](docs/workers.md), [repositories](tools/repo/README.md).
+The tree follows the roles: `hive` and `cli/` run on the manager, `gate/` is installed on the gate and `worker/` on each worker, with `tests/` beside them. Details: [gate](docs/gate.md), [workers](docs/workers.md), [repositories](docs/repos.md).

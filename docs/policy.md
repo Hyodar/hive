@@ -1,6 +1,6 @@
 # Gate policy
 
-The gate runs a call only when two independent checks agree. The operation parser in `gate/ops.py` turns the argv a worker sent into one of a closed set of typed operations, or refuses it; the policy in `/var/lib/ghgate/policy.json` then decides whether that operation, from that worker, on that repository, runs automatically, waits for your approval or is denied. Anything the parser does not recognise never reaches the policy, so the policy never has to anticipate a spelling of a command it has not seen.
+The gate runs a call only when two independent checks agree. The operation parser in `gate/ghgate/ops.py` turns the argv a worker sent into one of a closed set of typed operations, or refuses it; the policy in `/var/lib/ghgate/policy.json` then decides whether that operation, from that worker, on that repository, runs automatically, waits for your approval or is denied. Anything the parser does not recognise never reaches the policy, so the policy never has to anticipate a spelling of a command it has not seen.
 
 ## Typed operations
 
@@ -8,7 +8,7 @@ The parser accepts each supported `gh` command only in canonical form: the comma
 
 `gh api` is open only for shapes the policy names. A REST shape is a method and a path pattern with typed placeholders (`{owner}`, `{repo}`, `{number}`, `{sha}`, `{ref}`, `{name}`, `{path}`) plus the field names it may carry; query strings, headers, `--input`, typed fields reading files and other hosts are refused. A GraphQL entry is a named document matched after comments and whitespace are normalised, with its variables declared by type; any other document is refused, and a document containing a mutation is a write that always needs a human.
 
-The tables were taken from gh's own help for the release in `ops.GH_VERSION` (2.87). The daemon refuses every operation when the gate's gh is another release, because a newer gh may accept spellings the tables do not know. Before moving the pin, run `gate/check_gh_flags.py <gh>`, which compares every accepted flag, its short form and whether it takes a value with that gh's help.
+The tables were taken from gh's own help for the release in `ops.GH_VERSION` (2.87). The daemon refuses every operation when the gate's gh is another release, because a newer gh may accept spellings the tables do not know. Before moving the pin, run `gate/bin/check_gh_flags.py <gh>`, which compares every accepted flag, its short form and whether it takes a value with that gh's help.
 
 ## Evaluation
 
@@ -45,7 +45,7 @@ A few floors sit under every outcome. A write that would be allowed still waits 
 }
 ```
 
-`ghgatectl policy edit` (or `hive gate policy edit`) validates the file before applying it, and every request records the sha256 of the policy that judged it. `gate/test_policy.py` holds the regression cases: add one for every rule you rely on.
+`ghgatectl policy edit` (or `hive gate policy edit`) validates the file before applying it, and every request records the sha256 of the policy that judged it. `tests/gate/test_policy.py` holds the regression cases: add one for every rule you rely on.
 
 ## Supported operations
 
