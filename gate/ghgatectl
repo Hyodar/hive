@@ -1,15 +1,21 @@
 #!/usr/bin/python3 -I
 """ghgatectl: operator CLI for ghgated (talks to /run/ghgate/admin.sock)."""
+import fcntl
 import getpass
 import json
 import os
+import re
 import socket
 import struct
 import sys
 import time
 
-ADMIN_SOCK = "/run/ghgate/admin.sock"
+ADMIN_SOCK = os.environ.get("GHGATE_ADMIN_SOCK", "/run/ghgate/admin.sock")
 CONFIG = "/etc/ghgate/config.json"
+AUTHORIZED_KEYS = os.environ.get("GHGATE_AUTHORIZED_KEYS", "/etc/ssh/ghgate_authorized_keys")
+RELAY = "/usr/local/lib/ghgate/ghgate_client.py"
+WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$")
 sys.path.insert(0, "/usr/local/lib/ghgate")
 
 USAGE = """usage: ghgatectl <command>
@@ -26,9 +32,11 @@ USAGE = """usage: ghgatectl <command>
   policy rm-repo <owner/repo>
   passwd                         set the web UI password (asks twice); first access can also set it with the setup code
   passwd --clear                 drop the password: the UI goes back to first-access setup (new code sent to Telegram)
-  clients                        tailnet nodes that called the gh relay and whether they are allowed
-  allow-client <node> | deny-client <node>   answer a waiting node (its held call then runs or fails)
-  forget-client <node>           drop the record; the node is asked about again on its next call
+  clients                        callers (worker keys) that used the gh relay and whether they are allowed
+  allow-client <caller> | deny-client <caller>   answer a waiting caller (its held call then runs or fails)
+  forget-client <caller>         drop the record; the key is asked about again on its next call
+  enroll <worker> <ssh-ed25519 key>   let a worker's key reach the relay; its first call is held until allowed
+  revoke <worker>                remove the worker's key from the relay and cancel its pending requests
   reload                         re-read /etc/ghgate/config.json"""
 
 
@@ -56,6 +64,24 @@ def call(op, **kw):
     return res
 
 
+def set_worker_key(name, pubkey):
+    """Replace the worker's line in the relay's authorized_keys (pubkey None removes it). Root only."""
+    tag = f"hive-worker:{name}"
+    with open(AUTHORIZED_KEYS, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        lines = [ln for ln in f.read().splitlines() if ln.strip() and ln.split()[-1] != tag]
+        if pubkey:
+            if any(pubkey in ln for ln in lines):
+                sys.exit("that key is already in the relay's authorized_keys under another name")
+            lines.append(f'restrict,command="{RELAY}" {pubkey} {tag}')
+        tmp = AUTHORIZED_KEYS + ".tmp"
+        with open(tmp, "w") as out:
+            out.write("".join(ln + "\n" for ln in lines))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, AUTHORIZED_KEYS)
+
+
 def fmt_rows(rows):
     for r in rows:
         ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
@@ -73,7 +99,7 @@ def fmt_clients(clients):
     for c in clients:
         seen = time.strftime("%m-%d %H:%M", time.localtime(c.get("last_seen") or c.get("first_seen") or 0))
         who = f" by {c['decided_by']}" if c.get("decided_by") else ""
-        print(f"{c['status']:<8}{who:<22} {c.get('name') or c.get('host') or '?':<20} {c['node']:<28} {', '.join(c.get('ips') or []):<42} last {seen}")
+        print(f"{c['status']:<8}{who:<22} {c.get('name') or c.get('host') or '?':<20} {c['id']:<52} {', '.join(c.get('ips') or []):<34} last {seen}")
 
 
 def main(argv):
@@ -173,6 +199,22 @@ def main(argv):
                 print("removed the legacy ui_password_hash from config.json")
     elif cmd == "clients":
         fmt_clients(call("clients")["clients"])
+    elif cmd == "enroll" and len(args) >= 3:
+        name, pubkey = args[0], " ".join(args[1:3])
+        if not WORKER_RE.match(name) or not KEY_RE.match(pubkey):
+            sys.exit("usage: ghgatectl enroll <worker> ssh-ed25519 <base64>  (lowercase worker name)")
+        r = call("enroll", name=name, pubkey=pubkey)
+        if not r["ok"]:
+            sys.exit(r["msg"])
+        set_worker_key(name, pubkey)
+        print(r["msg"])
+    elif cmd == "revoke" and len(args) == 1:
+        if not WORKER_RE.match(args[0]):
+            sys.exit("usage: ghgatectl revoke <worker>")
+        set_worker_key(args[0], None)
+        r = call("revoke", name=args[0])
+        print(r["msg"])
+        return 0 if r["ok"] else 1
     elif cmd in ("allow-client", "deny-client", "forget-client") and len(args) == 1:
         r = call(cmd.replace("-", "_"), node=args[0])
         print(r["msg"])

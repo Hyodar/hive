@@ -13,7 +13,9 @@ Without `--tailscale-key`, setup ends in an ssh session on the worker so you can
 
 ## What runs on a worker
 
-Agents run as the `worker` user, which has passwordless sudo: hive does not try to contain the agent inside the VM. `xclaude`, `xcodex` and `xamp` start Claude Code, Codex and Amp with their permission prompts turned off. `codex-account` and `claude-account` keep several provider logins side by side and switch between them with a symlink (`setup`, `save`, `use`, `list`, `current`); see their READMEs under `tools/`.
+Agents run as the `worker` user, which has passwordless sudo: hive does not try to contain the agent inside the VM, and instead keeps everything worth protecting off it. `xclaude`, `xcodex` and `xamp` start Claude Code, Codex and Amp with their permission prompts turned off. `codex-account` and `claude-account` keep several provider logins side by side and switch between them with a symlink (`setup`, `save`, `use`, `list`, `current`); see their READMEs under `tools/`.
+
+`gh` on a worker is a shim that relays every call to the gate, and `alertme` and `promptme` send messages to your Telegram through the gate as well; none of them needs a credential beyond the worker's caller key in `/etc/hive/gate/`, which is generated on the worker and never leaves it. Setup enrolls that key with the gate, after which the worker is held until you allow it once (`hive gate allow <name>` or the Telegram button). `hive worker rm` revokes the key on the gate before dropping the worker from the registry, and `hive worker enroll <name>` repeats enrollment, for instance for a worker set up before the gate existed. [The gate docs](gate.md) explain what happens to a call on the other side.
 
 ## Manager state
 

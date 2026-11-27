@@ -1,0 +1,58 @@
+# The gate
+
+The gate is one VM on the tailnet that holds the only GitHub token in a hive. Workers have a `gh` shim that sends each invocation over ssh to the gate's relay account; the daemon there parses it, applies the policy, asks you when a call needs approval, runs it with the token and streams the output back. The gate also owns the one Telegram bot: approvals, new-caller prompts and the agents' `alertme`/`promptme` messages all go through it, so no worker ever holds bot credentials.
+
+## Installing
+
+Start from Debian 13 or a recent Ubuntu with `python3`, `gh`, `git`, `nftables`, `openssh-server` (9.9 or newer, for the ML-KEM key exchange) and Tailscale. Join the tailnet without Tailscale SSH, since it would take over port 22 and bypass the relay's forced command, and disable key expiry for the node in the admin console. Then copy this repository to the VM and run, as root:
+
+```sh
+sudo ./hive gate init
+```
+
+`hive gate init` runs `gate/install.sh` and loads `gate/etc/nftables.conf`. The installer creates the `ghgate` system user that runs the daemon and the `ghclient` account whose only login shell is the relay, installs the daemon, UI and `ghgatectl`, the systemd unit with its sandbox, the sshd drop-in and the kernel and journald settings. It is idempotent and never overwrites `/etc/ghgate/config.json`, the policy or the stored token. The firewall admits only tailnet traffic to ports 22 and 8484 and lets the daemon reach nothing but HTTPS and DNS; pass `--no-firewall` to load it yourself after review.
+
+Two steps stay manual because they involve secrets. Log the daemon's gh into GitHub with a fine-grained token limited to the repositories in the policy, typed on stdin so it never lands in a file you wrote: `sudo -u ghgate env HOME=/var/lib/ghgate GH_CONFIG_DIR=/var/lib/ghgate/gh gh auth login --with-token`, then `systemctl restart ghgate`. Create a bot with BotFather that nothing else uses, put its token and your chat id in `/etc/ghgate/config.json` and run `ghgatectl reload`.
+
+Finally, on the manager, point hive at the gate. `hive gate use` reads the gate's ssh host key over your root session and stores it, so workers later pin it instead of trusting first use:
+
+```sh
+hive gate use <gate tailnet address>
+```
+
+## Workers as callers
+
+Each worker has its own caller key, generated on the worker by `hive worker setup` and never copied off it. Setup writes an ssh config entry `hive-gate` on the worker that uses that key and the pinned host key, then runs `ghgatectl enroll <worker> <public key>` on the gate. Enrolling adds a `restrict` line for the key to `/etc/ssh/ghgate_authorized_keys` and registers the caller `worker:<name>` as held: its first call waits while the gate asks you on Telegram, in the UI and through `hive gate callers`. Allow it once with the button or `hive gate allow <name>`; deny it and every later call fails with exit 77.
+
+The relay learns which key authenticated from sshd's `ExposeAuthInfo`, so a worker cannot claim another worker's identity, and a key that was not enrolled (an older client machine, say) shows up as `key:<fingerprint>` and is held the same way. The tailnet nodes a caller connects from are recorded too: those nodes can never log in to the web UI or approve requests, whatever happens to their keys. `hive worker rm` revokes the caller, which removes its key line and cancels everything it has waiting, and `hive worker enroll <name>` repeats enrollment for a worker set up before the gate existed or after the gate moved.
+
+## Notifications
+
+`alertme` and `promptme` on a worker are calls to the same relay with a notification instead of a gh command. The gate accepts them only from allowed callers, at most twenty per caller in ten minutes and two open questions at a time, and renders them as untrusted text: the message starts with the worker's name as the gate knows it, the agent's title and description are escaped inside a quote block, and no message an agent sends ever carries buttons. A `promptme` question waits until you reply to that Telegram message (or its timeout passes, exit 2) and prints your reply on the worker.
+
+## Operating it
+
+From the manager, `hive gate status`, `hive gate log`, `hive gate show <id>`, `hive gate approve <id>` and `hive gate reject <id> [why]` wrap `ghgatectl` over ssh as root; `hive gate policy` prints the policy and `hive gate policy edit` opens it in an editor on the gate. Anything else `ghgatectl` offers is reachable as `hive gate ctl <args>`. The web UI at `http://<gate>:8484` shows pending requests, callers, the policy and the history; its first visit asks for the setup code the daemon sends to Telegram (also in `journalctl -u ghgate`) and a password.
+
+## `/etc/ghgate/config.json`
+
+Edit it as root, then `ghgatectl reload`.
+
+| field | default | meaning |
+|---|---|---|
+| `ui_port` | `8484` | web UI port (change it in `gate/etc/nftables.conf` too) |
+| `ui_bind` | `"tailscale"` | `"tailscale"` binds every address from `tailscale ip`; otherwise one address or a list |
+| `ui_allowed_ips` | `[]` | optional allow-list of UI client addresses; non-tailnet addresses are always refused |
+| `approval_timeout_s` | `1800` | how long approvals and held first calls wait |
+| `allow_self_approval` | `false` | lets caller nodes use the UI and approve their own calls; leave it off |
+| `retention_days` | `180` | requests older than this are deleted hourly |
+| `max_db_mb` | `10240` | cap on live database data; the oldest stored outputs are evicted first |
+| `telegram.bot_token` | empty | bot dedicated to the gate |
+| `telegram.chat_id` | empty | chat that receives the messages |
+| `telegram.approver_ids` | `[]` | Telegram user ids whose button presses and replies count; empty means the user of a private `chat_id` |
+| `telegram.actions` | `true` | `false` sends plain notices without buttons and stops polling |
+| `telegram.mute` | `[]` | events not to send: `approval`, `blocked`, `client`, `done`, `expired`, `notify`, `pause`, `paused`, `setup` |
+
+## Operator checklist
+
+A few protections live outside the repository. Give the gate a bot nobody else holds, keep root access to the gate to your own key (ed25519 or rsa-sha2), and replace any broad OAuth token with a fine-grained one so GitHub enforces the repository list even if the gate is compromised. In the Tailscale ACLs, let workers reach only the gate's port 22 and your own devices ports 22 and 8484, and if the provider has a cloud firewall, allow only Tailscale's UDP port in front of nftables.

@@ -45,6 +45,9 @@ class Wire:
 
 A4, A6, B4, OP = "100.64.0.2", "fd7a:115c:a1e0::2", "100.64.0.3", "100.64.0.99"
 NODES = {A4: "node:client-a", A6: "node:client-a", B4: "node:client-b", OP: "node:operator"}
+FP_A, FP_B = "SHA256:keyA", "SHA256:keyB"
+KEYS = {A4: FP_A, A6: FP_A, B4: FP_B}
+CALLER = {A4: "worker:client-a", A6: "worker:client-a", B4: "worker:client-b"}
 POLICY = P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "approve"}}})
 
 
@@ -56,16 +59,17 @@ def gateway(**cfg):
     g.tg_update = lambda *a, **k: None
     g.policy = lambda: POLICY
     g.node_info = lambda ip: {"id": NODES.get(ip, "ip:" + ip), "name": "", "user": ""}
-    for n in ("node:client-a", "node:client-b"):
-        g.clients[n] = {"status": "allowed", "first_seen": 0, "last_seen": None, "ips": [], "name": "",
-                        "user": "", "host": "", "decided_by": "t", "decided_at": 0}
+    for n, fp in (("client-a", FP_A), ("client-b", FP_B)):
+        g.clients["worker:" + n] = {"status": "allowed", "kind": "worker", "key_fp": fp, "pubkey": "", "first_seen": 0,
+                                    "last_seen": None, "ips": [], "nodes": ["node:" + n], "name": n,
+                                    "user": "", "host": "", "decided_by": "t", "decided_at": 0}
     return g
 
 
 def submit(g, argv, source=A4, stdin=None, wait=0, hints=None, **extra):
     """handle_client on one request; (output bytes, the Run registered by it or None)."""
     msg = {"v": 1, "argv": argv, "hints": {"repo": "owner/repo", "branch": "main"} if hints is None else hints,
-           "source": source, "wait": wait, **extra}
+           "source": source, "key_fp": KEYS.get(source, "SHA256:other"), "wait": wait, **extra}
     if stdin is not None:
         msg["stdin"] = base64.b64encode(stdin).decode()
     w = Wire(msg)
@@ -79,7 +83,7 @@ def submit(g, argv, source=A4, stdin=None, wait=0, hints=None, **extra):
 
 def meta(g, args, source):
     w = Wire()
-    g.handle_meta(w, args, source)
+    g.handle_meta(w, args, CALLER[source])
     return bytes(w.output)
 
 
@@ -103,7 +107,7 @@ for name, msg in (("argv not a list", {"argv": "issue list"}), ("argv element no
                   ("NUL in argv", {"argv": ["issue", "li\x00st"]}), ("unknown version", {"v": 2, "argv": ["issue", "list"]}),
                   ("hints not an object", {"argv": ["issue", "list"], "hints": [1]}),
                   ("wait not a number", {"argv": ["issue", "list"], "wait": "soon"})):
-    w = Wire({"source": A4, **msg})
+    w = Wire({"source": A4, "key_fp": FP_A, **msg})
     g.handle_client(w)
     check(f"parsing: {name} is a bad request", b"bad request" in bytes(w.output))
 out, run = submit(g, ["issue", "create", "--title", "\x1b[31mred"])
@@ -139,9 +143,9 @@ g.set_paused(False, "t")
 run.created -= 100
 check("approve after the timeout is refused", "expired" in g.approve(run.id, "t")[1])
 run.created = time.time()
-g.clients["node:client-a"]["status"] = "denied"
+g.clients["worker:client-a"]["status"] = "denied"
 check("approve for a node denied since is refused", "no longer allowed" in g.approve(run.id, "t")[1])
-g.clients["node:client-a"]["status"] = "allowed"
+g.clients["worker:client-a"]["status"] = "allowed"
 g.policy = lambda: P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "deny"}}})
 check("approve under a policy that now denies it is refused", "blocks" in g.approve(run.id, "t")[1])
 g.policy = lambda: POLICY
@@ -214,7 +218,7 @@ check("a signal-terminated gh gives a byte-sized exit code", run.exit_code == 13
 # -- Telegram buttons --
 g = gateway()
 g.client_nonce["node:x"] = "abc123"
-g.clients["node:x"] = {**g.clients["node:client-a"], "status": "pending"}
+g.clients["node:x"] = {**g.clients["worker:client-a"], "status": "pending"}
 first = g.tg_action("allowclient:abc123", "t")[0]
 check("a client button works once", first and not g.tg_action("denyclient:abc123", "t")[0] and g.clients["node:x"]["status"] == "allowed")
 buttons = []
@@ -265,11 +269,11 @@ check("the plain-text fallback keeps a literal <x> from the command", "--title <
 
 # -- held calls and limits are per node --
 g = gateway()
-g.clients["node:client-b"]["status"] = "denied"
+g.clients["worker:client-b"]["status"] = "denied"
 c = Conn()
 check("a call from a denied node gets exit 77 and no exception",
-      g.gate_client(c, "node:client-b", ["issue", "list"]) is False and c.out.endswith(bytes([D.F_EXIT, 0, 0, 0, 1, D.EXIT_BLOCKED])))
-g.clients["node:new"] = {**g.clients["node:client-a"], "status": "pending"}
+      g.gate_client(c, "worker:client-b", ["issue", "list"]) is False and c.out.endswith(bytes([D.F_EXIT, 0, 0, 0, 1, D.EXIT_BLOCKED])))
+g.clients["node:new"] = {**g.clients["worker:client-a"], "status": "pending"}
 c = Conn()
 res = []
 t = threading.Thread(target=lambda: res.append(g.gate_client(c, "node:new", ["issue", "list"])))
@@ -277,18 +281,18 @@ t.start()
 time.sleep(0.2)
 g.decide_client("node:new", False, "t")
 t.join(5)
-check("a held call denied while waiting is told so without crashing", res == [False] and b"node denied" in c.out)
+check("a held call denied while waiting is told so without crashing", res == [False] and b"caller denied" in c.out)
 with patch.object(D, "RATE_MAX", 2):
     g = gateway()
     submit(g, ["issue", "list"], source=A4)
     submit(g, ["issue", "list"], source=A6)
     out, _ = submit(g, ["issue", "list"], source=A4)
-check("the rate limit counts both addresses of one node together", b"rate limit" in out)
+check("the rate limit counts both addresses of one caller together", b"rate limit" in out)
 with patch.object(D, "MAX_PENDING_PER_SOURCE", 1):
     g = gateway()
     submit(g, ["issue", "create", "--title", "a"], source=A4)
     out, _ = submit(g, ["issue", "create", "--title", "b"], source=A6)
-check("the pending cap counts both addresses of one node together", b"already wait" in out)
+check("the pending cap counts both addresses of one caller together", b"already wait" in out)
 
 # -- the approver sees the whole command --
 g = gateway()

@@ -1,278 +1,204 @@
 #!/bin/bash
-# hive worker - Manage worker machines
-# Subcommands: setup, add, ls, rm, set, ssh
+# hive worker: manage worker machines (setup, add, ls, rm, enroll, set, ssh).
+set -euo pipefail
 
-set -e
+TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=tools/hive/lib.sh
+source "$TOOLS/hive/lib.sh"
 
-HIVE_DIR="${HIVE_DIR:-$HOME/.hive}"
-WORKERS_FILE="$HIVE_DIR/workers.json"
-HIVE_SSH_DIR="$HIVE_DIR/ssh"
-
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m'
-
-ensure_workers_file() {
-    if [ ! -f "$WORKERS_FILE" ]; then
-        echo -e "${RED}[ERROR]${NC} Workers registry not found. Run 'hive init' first."
-        exit 1
-    fi
-}
-
-# Resolve SSH identity for a worker: per-worker quick-ssh key > configured ssh_key > default
-resolve_worker_ssh_id() {
-    local NAME="$1"
-    local HIVE_KEY="$HIVE_SSH_DIR/${NAME}_ed25519"
-    if [ -f "$HIVE_KEY" ]; then
-        echo "-i $HIVE_KEY"
-        return
-    fi
-    if [ -f "$WORKERS_FILE" ]; then
-        local SSH_KEY
-        SSH_KEY=$(jq -r --arg name "$NAME" '.workers[$name].ssh_key // empty' "$WORKERS_FILE" 2>/dev/null)
-        if [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
-            echo "-i $SSH_KEY"
-            return
-        fi
-    fi
-}
+WORKER_NAME_RE='^[a-z0-9][a-z0-9-]{0,62}$'
 
 # ---- hive worker add ----
 worker_add() {
-    local NAME=""
-    local HOST=""
-    local SSH_KEY=""
-
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --host) HOST="$2"; shift 2 ;;
-            --ssh-key) SSH_KEY="$2"; shift 2 ;;
+    local name="" host="" ssh_key=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host) host="${2:?}"; shift 2 ;;
+            --ssh-key) ssh_key="${2:?}"; shift 2 ;;
             --help|-h)
-                echo "Usage: hive worker add <name> [--host <host>] [--ssh-key <path>]"
-                echo ""
-                echo "Register a worker without running setup."
-                echo "Name should match the machine's Tailscale name."
-                echo "Host defaults to the name (for Tailscale DNS)."
-                echo "SSH key is stored and used for all SSH operations to this worker."
-                exit 0
-                ;;
-            -*)
-                echo -e "${RED}Unknown option: $1${NC}"; exit 1 ;;
-            *)
-                if [ -z "$NAME" ]; then NAME="$1"
-                else echo -e "${RED}Too many arguments${NC}"; exit 1
-                fi
-                shift ;;
+                cat <<USAGE
+Usage: hive worker add <name> [--host <host>] [--ssh-key <path>]
+
+Register a worker without running setup. The name should match the machine's
+Tailscale name; the host defaults to it. The ssh key is used for every hive ssh
+command to this worker.
+USAGE
+                exit 0 ;;
+            -*) die "Unknown option: $1" ;;
+            *) [ -z "$name" ] || die "Too many arguments"; name="$1"; shift ;;
         esac
     done
-
-    if [ -z "$NAME" ]; then
-        echo -e "${RED}[ERROR]${NC} Worker name is required"
-        echo "Usage: hive worker add <name> [--host <host>] [--ssh-key <path>]"
-        exit 1
-    fi
-
+    [ -n "$name" ] || die "Usage: hive worker add <name> [--host <host>] [--ssh-key <path>]"
     ensure_workers_file
-
-    HOST="${HOST:-$NAME}"
-
-    if jq -e ".workers[\"$NAME\"]" "$WORKERS_FILE" >/dev/null 2>&1; then
-        echo -e "${YELLOW}[WARN]${NC} Worker '$NAME' is already registered"
+    host="${host:-$name}"
+    if jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null; then
+        warn "Worker '$name' is already registered"
         return 0
     fi
-
-    local ADDED=$(date -Iseconds)
     local tmp
-    tmp=$(mktemp)
-    if [ -n "$SSH_KEY" ]; then
-        jq --arg name "$NAME" --arg host "$HOST" --arg added "$ADDED" --arg ssh_key "$SSH_KEY" \
-            '.workers[$name] = {"host": $host, "name": $name, "added": $added, "ssh_key": $ssh_key}' \
-            "$WORKERS_FILE" > "$tmp"
-    else
-        jq --arg name "$NAME" --arg host "$HOST" --arg added "$ADDED" \
-            '.workers[$name] = {"host": $host, "name": $name, "added": $added}' \
-            "$WORKERS_FILE" > "$tmp"
-    fi
-    cat "$tmp" > "$WORKERS_FILE"
-    rm -f "$tmp"
-
-    echo -e "${GREEN}[OK]${NC} Worker '$NAME' registered (host: $HOST)"
+    tmp=$(mktemp "$WORKERS_FILE.XXXXXX")
+    jq --arg n "$name" --arg h "$host" --arg a "$(date -Iseconds)" --arg k "$ssh_key" \
+        '.workers[$n] = ({host: $h, name: $n, added: $a} + (if $k == "" then {} else {ssh_key: $k} end))' \
+        "$WORKERS_FILE" > "$tmp" && mv "$tmp" "$WORKERS_FILE"
+    ok "Worker '$name' registered (host: $host)"
 }
 
 # ---- hive worker ls ----
 worker_ls() {
     ensure_workers_file
-
-    local COUNT=$(jq '.workers | length' "$WORKERS_FILE")
-
-    if [ "$COUNT" -eq 0 ]; then
+    local count
+    count=$(jq '.workers | length' "$WORKERS_FILE")
+    if [ "$count" -eq 0 ]; then
         echo "No workers registered."
         echo "Use 'hive worker add <name>' or 'hive worker setup <host> --name <name>'"
         return 0
     fi
-
-    echo -e "${CYAN}Registered workers ($COUNT):${NC}"
+    echo -e "${CYAN}Registered workers ($count):${NC}"
     echo ""
-    printf "  %-20s %-30s %s\n" "NAME" "HOST" "ADDED"
-    printf "  %-20s %-30s %s\n" "----" "----" "-----"
-    jq -r '.workers | to_entries[] | "  \(.value.name)\t\(.value.host)\t\(.value.added)"' "$WORKERS_FILE" \
-        | while IFS=$'\t' read -r name host added; do
-            printf "  %-20s %-30s %s\n" "$name" "$host" "$added"
+    printf "  %-20s %-30s %-10s %s\n" "NAME" "HOST" "STATE" "ADDED"
+    printf "  %-20s %-30s %-10s %s\n" "----" "----" "-----" "-----"
+    jq -r '.workers | to_entries[] | [.value.name, .value.host, (.value.state // "active"), .value.added] | @tsv' "$WORKERS_FILE" \
+        | while IFS=$'\t' read -r name host state added; do
+            printf "  %-20s %-30s %-10s %s\n" "$name" "$host" "$state" "$added"
         done
     echo ""
 }
 
+# Enroll a worker's caller key with the gate: write the gate's ssh config and pinned host key on the
+# worker, read the worker's public key, register it with ghgatectl. The worker stays held until
+# `hive gate allow`.
+enroll_worker() {
+    local name="$1" target="$2"; shift 2
+    local host host_key pub
+    host=$(gate_host)
+    host_key=$(config_get '.gate.host_key')
+    if [ -z "$host" ] || [ -z "$host_key" ]; then
+        warn "No gate configured ('hive gate use <host>'); '$name' has no gh access yet"
+        return 0
+    fi
+    [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || die "Gate host '$host' is not a plain address"
+    [[ "$host_key" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] || die "Stored gate host key is malformed; rerun 'hive gate use'"
+    # shellcheck disable=SC2029
+    pub=$(ssh "$@" "$target" "sudo bash -s -- $(printf '%q ' "$host" "$host_key")" <<'REMOTE' | tail -1 | awk '{print $1" "$2}'
+set -euo pipefail
+d=/etc/hive/gate
+[ -f "$d/caller_ed25519.pub" ] || { echo "no caller key: rerun hive worker setup" >&2; exit 1; }
+printf '%s %s\n' "$1" "$2" > "$d/known_hosts"
+chmod 644 "$d/known_hosts"
+cat > /etc/ssh/ssh_config.d/50-hive-gate.conf <<CONF
+# hive: gh, alertme and promptme relay to the gate
+Host hive-gate
+    HostName $1
+    User ghclient
+    IdentityFile $d/caller_ed25519
+    IdentitiesOnly yes
+    UserKnownHostsFile $d/known_hosts
+    StrictHostKeyChecking yes
+    BatchMode yes
+    ServerAliveInterval 30
+CONF
+cat "$d/caller_ed25519.pub"
+REMOTE
+)
+    [[ "$pub" == ssh-ed25519\ * ]] || die "Could not read the caller key of '$name'"
+    gate_ctl enroll "$name" "$pub"
+    echo "Allow it once with: hive gate allow $name (or from Telegram when its first gh call arrives)"
+}
+
+# ---- hive worker enroll ----
+worker_enroll() {
+    local name="${1:-}"
+    [ -n "$name" ] || die "Usage: hive worker enroll <name>"
+    ensure_workers_file
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    worker_ssh_opts "$name"
+    enroll_worker "$name" "$(worker_host "$name")" "${WORKER_SSH_OPTS[@]}"
+}
+
 # ---- hive worker rm ----
 worker_rm() {
-    local NAME="$1"
-
-    if [ -z "$NAME" ]; then
-        echo -e "${RED}[ERROR]${NC} Worker name is required"
-        echo "Usage: hive worker rm <name>"
-        exit 1
-    fi
-
+    local name="${1:-}"
+    [ -n "$name" ] || die "Usage: hive worker rm <name>"
     ensure_workers_file
-
-    if ! jq -e ".workers[\"$NAME\"]" "$WORKERS_FILE" >/dev/null 2>&1; then
-        echo -e "${RED}[ERROR]${NC} Worker '$NAME' not found"
-        exit 1
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    if [ -n "$(gate_admin)" ]; then
+        gate_ctl revoke "$name" || warn "Could not revoke '$name' on the gate; run 'hive gate ctl revoke $name' later"
     fi
-
     local tmp
-    tmp=$(mktemp)
-    jq --arg name "$NAME" 'del(.workers[$name])' "$WORKERS_FILE" > "$tmp"
-    cat "$tmp" > "$WORKERS_FILE"
-    rm -f "$tmp"
-
-    echo -e "${GREEN}[OK]${NC} Worker '$NAME' removed"
+    tmp=$(mktemp "$WORKERS_FILE.XXXXXX")
+    jq --arg n "$name" 'del(.workers[$n])' "$WORKERS_FILE" > "$tmp" && mv "$tmp" "$WORKERS_FILE"
+    ok "Worker '$name' removed"
 }
 
 # ---- hive worker set quick-ssh ----
 worker_set_quick_ssh() {
-    local WORKER=""
-    local ENABLE=""
-
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --name) WORKER="$2"; shift 2 ;;
+    local worker="" enable=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) worker="${2:?}"; shift 2 ;;
             --help|-h)
-                echo "Usage: hive worker set quick-ssh --name <worker> <true|false>"
-                echo ""
-                echo "Set up or remove passwordless SSH to a worker."
-                echo "  true   Generate a quick-ssh key and copy it to the worker"
-                echo "  false  Remove the quick-ssh key locally and from the worker"
-                exit 0
-                ;;
-            -*)
-                echo -e "${RED}Unknown option: $1${NC}"; exit 1 ;;
-            true|false)
-                ENABLE="$1"; shift ;;
-            *)
-                echo -e "${RED}Unexpected argument: $1${NC}"; exit 1 ;;
+                cat <<USAGE
+Usage: hive worker set quick-ssh --name <worker> <true|false>
+
+  true   generate a quick-ssh key and copy it to the worker
+  false  remove the quick-ssh key locally and from the worker
+USAGE
+                exit 0 ;;
+            true|false) enable="$1"; shift ;;
+            -*) die "Unknown option: $1" ;;
+            *) die "Unexpected argument: $1" ;;
         esac
     done
-
-    if [ -z "$WORKER" ] || [ -z "$ENABLE" ]; then
-        echo -e "${RED}[ERROR]${NC} Both --name and true/false are required"
-        echo "Usage: hive worker set quick-ssh --name <worker> <true|false>"
-        exit 1
-    fi
-
+    [ -n "$worker" ] && [ -n "$enable" ] || die "Usage: hive worker set quick-ssh --name <worker> <true|false>"
     ensure_workers_file
+    local host key="$HIVE_SSH_DIR/${worker}_ed25519"
+    host=$(jq -r --arg n "$worker" '.workers[$n].host // empty' "$WORKERS_FILE")
+    [ -n "$host" ] || die "Worker '$worker' not found"
 
-    local HOST
-    HOST=$(jq -r --arg name "$WORKER" '.workers[$name].host // empty' "$WORKERS_FILE" 2>/dev/null)
-    if [ -z "$HOST" ]; then
-        echo -e "${RED}[ERROR]${NC} Worker '$WORKER' not found"
-        exit 1
-    fi
-
-    local HIVE_KEY="$HIVE_SSH_DIR/${WORKER}_ed25519"
-
-    if [ "$ENABLE" = "true" ]; then
-        # Generate per-worker quick-ssh key if it doesn't exist
-        if [ ! -f "$HIVE_KEY" ]; then
-            echo -e "${BLUE}Generating quick-ssh key ($HIVE_KEY)...${NC}"
+    if [ "$enable" = true ]; then
+        if [ ! -f "$key" ]; then
             mkdir -p "$HIVE_SSH_DIR"
-            ssh-keygen -t ed25519 -N "" -f "$HIVE_KEY" -C "hive-$WORKER"
-            echo -e "${GREEN}[OK]${NC} Key generated: $HIVE_KEY"
-        else
-            echo -e "${BLUE}Using existing quick-ssh key: $HIVE_KEY${NC}"
+            ssh-keygen -t ed25519 -N "" -f "$key" -C "hive-$worker"
+            ok "Key generated: $key"
         fi
-
-        # Use the worker's configured ssh_key (if any) to authenticate for ssh-copy-id
-        local BASE_SSH_ID=""
-        local WORKER_SSH_KEY
-        WORKER_SSH_KEY=$(jq -r --arg name "$WORKER" '.workers[$name].ssh_key // empty' "$WORKERS_FILE" 2>/dev/null)
-        if [ -n "$WORKER_SSH_KEY" ] && [ -f "$WORKER_SSH_KEY" ]; then
-            BASE_SSH_ID="-o IdentityFile=$WORKER_SSH_KEY"
-        fi
-
-        # Copy quick-ssh key to worker
-        echo -e "${BLUE}Copying key to worker '$WORKER' ($HOST)...${NC}"
-        ssh-copy-id $BASE_SSH_ID -i "$HIVE_KEY" "$HOST"
-
-        echo ""
-        echo -e "${GREEN}[OK]${NC} Quick SSH configured for worker '$WORKER'"
-        echo "All SSH commands to this worker will now be passwordless."
-    else
-        # --- Disable quick-ssh ---
-        if [ ! -f "$HIVE_KEY" ]; then
-            echo -e "${YELLOW}[WARN]${NC} No quick-ssh key found for worker '$WORKER'"
-            return 0
-        fi
-
-        # Remove from remote authorized_keys
-        if [ -f "$HIVE_KEY.pub" ]; then
-            local PUB_KEY_DATA
-            PUB_KEY_DATA=$(awk '{print $2}' "$HIVE_KEY.pub")
-
-            # Use the quick-ssh key itself (still valid) to connect and remove it
-            echo -e "${BLUE}Removing key from worker '$WORKER' ($HOST)...${NC}"
-            ssh -i "$HIVE_KEY" "$HOST" "
-                if [ -f ~/.ssh/authorized_keys ]; then
-                    grep -vF '$PUB_KEY_DATA' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp
-                    mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys
-                fi
-            " 2>/dev/null || {
-                echo -e "${YELLOW}[WARN]${NC} Could not remove key from remote (worker may be unreachable)"
-            }
-        fi
-
-        # Delete local key files
-        rm -f "$HIVE_KEY" "$HIVE_KEY.pub"
-        echo -e "${GREEN}[OK]${NC} Quick SSH disabled for worker '$WORKER'"
+        local base=() cfg
+        cfg=$(jq -r --arg n "$worker" '.workers[$n].ssh_key // empty' "$WORKERS_FILE")
+        [ -n "$cfg" ] && [ -f "$cfg" ] && base=(-o "IdentityFile=$cfg")
+        ssh-copy-id "${base[@]}" -i "$key" "$host"
+        ok "Quick SSH configured for worker '$worker'"
+        return 0
     fi
+    if [ ! -f "$key" ]; then
+        warn "No quick-ssh key found for worker '$worker'"
+        return 0
+    fi
+    if [ -f "$key.pub" ]; then
+        local data
+        data=$(awk '{print $2}' "$key.pub")
+        # shellcheck disable=SC2029
+        ssh -i "$key" "$host" "f=~/.ssh/authorized_keys; [ -f \"\$f\" ] && grep -vF '$data' \"\$f\" > \"\$f.tmp\"; mv \"\$f.tmp\" \"\$f\"" \
+            || warn "Could not remove the key from the worker (unreachable?)"
+    fi
+    rm -f "$key" "$key.pub"
+    ok "Quick SSH disabled for worker '$worker'"
 }
 
 # ---- hive worker setup ----
 worker_setup() {
-    local HOST=""
-    local NAME=""
-    local PASSWORD=""
-    local TAILSCALE_KEY=""
-    local DESKTOP=false
-    local SSH_KEY=""
-
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --name) NAME="$2"; shift 2 ;;
-            --password) PASSWORD="$2"; shift 2 ;;
-            --tailscale-key) TAILSCALE_KEY="$2"; shift 2 ;;
-            --desktop) DESKTOP=true; shift ;;
-            --ssh-key) SSH_KEY="$2"; shift 2 ;;
+    local host="" name="" password="" ts_key="" desktop=false ssh_key=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) name="${2:?}"; shift 2 ;;
+            --password) password="${2:?}"; shift 2 ;;
+            --tailscale-key) ts_key="${2:?}"; shift 2 ;;
+            --desktop) desktop=true; shift ;;
+            --ssh-key) ssh_key="${2:?}"; shift 2 ;;
             --help|-h)
-                cat <<EOF
+                cat <<USAGE
 Usage: hive worker setup <host> --name <name> [options]
 
 Set up a remote machine as a hive worker via SSH.
 
-Arguments:
   host              SSH host (IP address, hostname, or user@host)
   --name            Tailscale machine name for this worker (also sets hostname)
   --password        Password for the 'worker' user (default: SSH key only)
@@ -280,212 +206,119 @@ Arguments:
   --desktop         Also install Cinnamon, NoMachine and VSCode (default: CLI only)
   --ssh-key         SSH key to use for accessing this machine (stored in metadata)
 
-This will:
-  1. Install git on the remote machine
-  2. Send the agent-setup repo via git bundle
-  3. Run the full worker installation (AI tools, desktop, etc.)
-     - Sets hostname to the given name
-     - Creates a 'worker' sudo user (NOPASSWD)
-     - Copies SSH keys to the worker user
-  4. Copy Telegram config from this manager
-  5. Register the worker (SSH via worker@<name>)
-  6. Open an interactive SSH session for final config (tailscale up)
-     (skipped when --tailscale-key is provided)
-EOF
-                exit 0
-                ;;
-            -*)
-                echo -e "${RED}Unknown option: $1${NC}"; exit 1 ;;
-            *)
-                if [ -z "$HOST" ]; then HOST="$1"
-                else echo -e "${RED}Too many arguments${NC}"; exit 1
-                fi
-                shift ;;
+Steps: install git, send this repo as a git bundle, run the worker installation
+(tools, gh shim pointed at the gate, caller key), enroll the caller key with the
+gate (held until 'hive gate allow <name>'), register the worker, and open an ssh
+session for 'tailscale up' unless --tailscale-key was given.
+USAGE
+                exit 0 ;;
+            -*) die "Unknown option: $1" ;;
+            *) [ -z "$host" ] || die "Too many arguments"; host="$1"; shift ;;
         esac
     done
-
-    if [ -z "$HOST" ] || [ -z "$NAME" ]; then
-        echo -e "${RED}[ERROR]${NC} Both host and --name are required"
-        echo "Usage: hive worker setup <host> --name <name> [options]"
-        exit 1
-    fi
-
+    [ -n "$host" ] && [ -n "$name" ] || die "Usage: hive worker setup <host> --name <name> [options]"
+    [[ "$name" =~ $WORKER_NAME_RE ]] || die "Worker names are lowercase letters, digits and dashes"
     ensure_workers_file
 
-    # Resolve SSH identity: --ssh-key flag for setup
-    local SETUP_SSH_ID=""
-    [ -n "$SSH_KEY" ] && SETUP_SSH_ID="-i $SSH_KEY"
+    local ssh_opts=()
+    [ -n "$ssh_key" ] && ssh_opts=(-i "$ssh_key")
+    local gate
+    gate=$(gate_host)
 
-    echo -e "${CYAN}"
-    echo "========================================"
-    echo "  Hive Worker Setup: $NAME"
-    echo "========================================"
-    echo -e "${NC}"
-    echo "  Host:      $HOST"
-    echo "  Name:      $NAME"
-    echo "  Hostname:  will be set to '$NAME'"
-    echo "  User:      'worker' (sudo, NOPASSWD)"
-    if [ -n "$PASSWORD" ]; then
-        echo "  Password:  (custom)"
-    else
-        echo "  Password:  (none, SSH key only)"
-    fi
-    if [ -n "$TAILSCALE_KEY" ]; then
-        echo "  Tailscale: auto-auth (key provided)"
-    else
-        echo "  Tailscale: manual (interactive SSH at end)"
-    fi
-    if [ "$DESKTOP" = true ]; then
-        echo "  Desktop:   Cinnamon + NoMachine"
-    else
-        echo "  Desktop:   none (CLI-only)"
-    fi
-    if [ -n "$SSH_KEY" ]; then
-        echo "  SSH key:   $SSH_KEY"
-    fi
+    echo -e "${CYAN}Hive worker setup: $name${NC}"
+    echo "  Host:      $host"
+    echo "  Hostname:  $name"
+    echo "  User:      worker (sudo, NOPASSWD), password: $([ -n "$password" ] && echo custom || echo none)"
+    echo "  Tailscale: $([ -n "$ts_key" ] && echo "auth key" || echo "manual, ssh session at the end")"
+    echo "  Desktop:   $([ "$desktop" = true ] && echo "Cinnamon + NoMachine" || echo "none (CLI only)")"
+    echo "  Gate:      ${gate:-none configured (no gh access)}"
+    [ -n "$ssh_key" ] && echo "  SSH key:   $ssh_key"
     echo ""
-    if [ -z "$TAILSCALE_KEY" ]; then
-        echo -e "${YELLOW}[IMPORTANT]${NC} Use '${NAME}' as this machine's"
-        echo "Tailscale name when you run 'tailscale up' later."
-        echo ""
-    fi
-    read -p "Continue? (y/N): " confirm
-    if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
-        echo "Cancelled."
-        exit 0
-    fi
+    local confirm
+    read -r -p "Continue? (y/N): " confirm
+    [ "$confirm" = y ] || [ "$confirm" = Y ] || { echo "Cancelled."; exit 0; }
 
-    # Find the agent-setup repo
-    REPO_DIR=""
-    if [ -f "$HIVE_DIR/.source_repo" ]; then
-        REPO_DIR=$(cat "$HIVE_DIR/.source_repo")
-    fi
-    if [ -z "$REPO_DIR" ] || [ ! -d "$REPO_DIR/.git" ]; then
-        echo -e "${RED}[ERROR]${NC} Cannot find agent-setup repo."
-        echo "Run 'hive init' first."
-        exit 1
-    fi
+    local repo_dir=""
+    [ -f "$HIVE_DIR/.source_repo" ] && repo_dir=$(cat "$HIVE_DIR/.source_repo")
+    [ -n "$repo_dir" ] && [ -d "$repo_dir/.git" ] || die "Cannot find the hive repo. Run 'hive init' first."
 
-    echo ""
     echo -e "${BLUE}[1/6]${NC} Installing git on remote..."
-    ssh $SETUP_SSH_ID "$HOST" "apt-get update -qq && apt-get install -y -qq git" 2>/dev/null || {
-        echo -e "${YELLOW}[WARN]${NC} Could not install git (may need sudo or already installed)"
-    }
+    ssh "${ssh_opts[@]}" "$host" "apt-get update -qq && apt-get install -y -qq git" >/dev/null 2>&1 \
+        || warn "Could not install git (may need sudo or already installed)"
 
-    echo -e "${BLUE}[2/6]${NC} Sending agent-setup repo..."
-    BUNDLE_FILE=$(mktemp /tmp/agent-setup-XXXXXX.bundle)
-    trap "rm -f '$BUNDLE_FILE'" EXIT
-    git -C "$REPO_DIR" bundle create "$BUNDLE_FILE" --all -- 2>/dev/null
-    scp $SETUP_SSH_ID -q "$BUNDLE_FILE" "$HOST:/tmp/agent-setup.bundle"
-    ssh $SETUP_SSH_ID "$HOST" "rm -rf ~/agent-setup && git clone /tmp/agent-setup.bundle ~/agent-setup && rm -f /tmp/agent-setup.bundle"
+    echo -e "${BLUE}[2/6]${NC} Sending the hive repo..."
+    local bundle
+    bundle=$(mktemp /tmp/hive-XXXXXX.bundle)
+    # shellcheck disable=SC2064
+    trap "rm -f '$bundle'" EXIT
+    git -C "$repo_dir" bundle create "$bundle" --all >/dev/null 2>&1
+    scp "${ssh_opts[@]}" -q "$bundle" "$host:/tmp/hive.bundle"
+    ssh "${ssh_opts[@]}" "$host" "rm -rf ~/hive && git clone -q /tmp/hive.bundle ~/hive && rm -f /tmp/hive.bundle"
 
     echo -e "${BLUE}[3/6]${NC} Running worker installation..."
-    INSTALL_ARGS="--name '$NAME'"
-    if [ -n "$PASSWORD" ]; then
-        INSTALL_ARGS="$INSTALL_ARGS --password '$PASSWORD'"
-    fi
-    if [ -n "$TAILSCALE_KEY" ]; then
-        INSTALL_ARGS="$INSTALL_ARGS --tailscale-key '$TAILSCALE_KEY'"
-    fi
-    if [ "$DESKTOP" = true ]; then
-        INSTALL_ARGS="$INSTALL_ARGS --desktop"
-    fi
-    ssh $SETUP_SSH_ID -t "$HOST" "cd ~/agent-setup && sudo bash tools/hive/install-worker.sh $INSTALL_ARGS"
+    local args=(--name "$name")
+    [ -n "$password" ] && args+=(--password "$password")
+    [ -n "$ts_key" ] && args+=(--tailscale-key "$ts_key")
+    [ "$desktop" = true ] && args+=(--desktop)
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" -t "$host" "cd ~/hive && sudo bash tools/hive/install-worker.sh $(printf '%q ' "${args[@]}")"
 
-    echo -e "${BLUE}[4/6]${NC} Copying Telegram config..."
-    TG_CONFIG="$HIVE_DIR/telegram_config.json"
-    if [ -f "$TG_CONFIG" ]; then
-        scp $SETUP_SSH_ID -q "$TG_CONFIG" "$HOST:/etc/hive/telegram_config.json"
-        ssh $SETUP_SSH_ID "$HOST" "systemctl restart agent-telegram-bot 2>/dev/null || true"
-        echo -e "${GREEN}[OK]${NC} Telegram config copied"
-    else
-        echo -e "${YELLOW}[WARN]${NC} No Telegram config found. Run 'hive init' first."
-    fi
+    echo -e "${BLUE}[4/6]${NC} Enrolling with the gate..."
+    enroll_worker "$name" "$host" "${ssh_opts[@]}"
 
     echo -e "${BLUE}[5/6]${NC} Registering worker..."
-    if [ -n "$SSH_KEY" ]; then
-        worker_add "$NAME" --host "worker@$NAME" --ssh-key "$SSH_KEY"
+    if [ -n "$ssh_key" ]; then
+        worker_add "$name" --host "worker@$name" --ssh-key "$ssh_key"
     else
-        worker_add "$NAME" --host "worker@$NAME"
+        worker_add "$name" --host "worker@$name"
     fi
 
-    echo -e "${BLUE}[6/6]${NC} Setup complete!"
-    echo ""
-    echo -e "${GREEN}========================================"
-    echo "  Worker '$NAME' is ready"
-    echo "========================================"
-    echo -e "${NC}"
-
-    if [ -n "$TAILSCALE_KEY" ]; then
-        echo "Tailscale is connected. Worker is fully configured."
-        echo ""
-        echo "Connect with:  hive worker ssh $NAME"
+    echo -e "${BLUE}[6/6]${NC} Worker '$name' is ready"
+    if [ -n "$ts_key" ]; then
+        echo "Connect with: hive worker ssh $name"
     else
-        echo "Opening SSH session for final configuration."
-        echo "You should run:"
-        echo "  sudo tailscale up --hostname=$NAME    # Connect to tailnet"
-        echo "  exit                                  # When done"
-        echo ""
-        echo -e "${BLUE}Connecting as worker@...${NC}"
-        # SSH as worker user to the original host to run tailscale up
-        BARE_HOST="${HOST#*@}"
-        ssh $SETUP_SSH_ID -t "worker@$BARE_HOST" || true
+        echo "Opening an ssh session for the last step. Run:"
+        echo "  sudo tailscale up --hostname=$name"
+        echo "  exit"
+        ssh "${ssh_opts[@]}" -t "worker@${host#*@}" || true
     fi
 }
 
-# ---- Route subcommand ----
-SUBCMD="${1:-}"
-shift 2>/dev/null || true
+usage() {
+    cat <<USAGE
+Usage: hive worker <command>
 
+  setup <host> --name <name> [--desktop]  set up a remote worker via ssh
+  add <name> [--host <host>]              register a worker without setup
+  ls                                      list registered workers
+  rm <name>                               revoke the worker on the gate and remove it
+  enroll <name>                           (re)enroll the worker's caller key with the gate
+  set quick-ssh --name <n> true|false     set up or remove passwordless ssh
+  ssh <name>                              ssh into a worker
+USAGE
+}
+
+SUBCMD="${1:-}"
+shift || true
 case "$SUBCMD" in
-    setup)   worker_setup "$@" ;;
-    add)     worker_add "$@" ;;
-    ls|list) worker_ls "$@" ;;
+    setup) worker_setup "$@" ;;
+    add) worker_add "$@" ;;
+    ls|list) worker_ls ;;
     rm|remove) worker_rm "$@" ;;
+    enroll) worker_enroll "$@" ;;
     set)
         SET_SUBCMD="${1:-}"
-        shift 2>/dev/null || true
+        shift || true
         case "$SET_SUBCMD" in
             quick-ssh) worker_set_quick_ssh "$@" ;;
-            --help|-h|help|"")
-                echo "Usage: hive worker set <setting>"
-                echo ""
-                echo "Settings:"
-                echo "  quick-ssh --name <worker> <true|false>"
-                ;;
-            *)
-                echo -e "${RED}Unknown setting: $SET_SUBCMD${NC}"
-                echo "Run 'hive worker set help' for usage"
-                exit 1
-                ;;
-        esac
-        ;;
+            ""|help|--help|-h) echo "Usage: hive worker set quick-ssh --name <worker> <true|false>" ;;
+            *) die "Unknown setting: $SET_SUBCMD" ;;
+        esac ;;
     ssh)
-        WORKER="${1:-}"
-        if [ -z "$WORKER" ]; then
-            echo -e "${RED}Usage: hive worker ssh <name>${NC}"
-            exit 1
-        fi
+        [ -n "${1:-}" ] || die "Usage: hive worker ssh <name>"
         ensure_workers_file
-        SSH_TARGET=$(jq -r --arg name "$WORKER" '.workers[$name].host // empty' "$WORKERS_FILE" 2>/dev/null)
-        SSH_TARGET="${SSH_TARGET:-$WORKER}"
-        WORKER_SSH_ID=$(resolve_worker_ssh_id "$WORKER")
-        exec ssh $WORKER_SSH_ID -t "$SSH_TARGET"
-        ;;
-    --help|-h|help)
-        echo "Usage: hive worker <command>"
-        echo ""
-        echo "Commands:"
-        echo "  setup <host> --name <name>          Set up a remote worker via SSH"
-        echo "  add <name> [--host <host>]          Register a worker without setup"
-        echo "  ls                                  List registered workers"
-        echo "  rm <name>                           Remove a worker from registry"
-        echo "  set quick-ssh --name <n> true|false Set up or remove passwordless SSH"
-        echo "  ssh <name>                          SSH into a worker"
-        ;;
-    *)
-        echo -e "${RED}Unknown worker command: ${SUBCMD:-<none>}${NC}"
-        echo "Run 'hive worker help' for usage"
-        exit 1
-        ;;
+        worker_ssh_opts "$1"
+        exec ssh "${WORKER_SSH_OPTS[@]}" -t "$(worker_host "$1")" ;;
+    help|--help|-h) usage ;;
+    *) usage >&2; exit 1 ;;
 esac

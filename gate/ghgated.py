@@ -68,7 +68,13 @@ MAX_ARGV_ITEMS, MAX_ARG_CHARS, MAX_ARGV_CHARS = 512, 32 * 1024, 256 * 1024
 MAX_STORED_STDIN = 1024 * 1024   # stdin kept in the audit db per request (the run itself gets all of it)
 SUB_QUEUE_FRAMES = 512           # frames a `wait` reader may lag behind before it is dropped
 NODE_CACHE_S = 600               # ip -> tailscale node identity
+NOTIFY_WINDOW_S, NOTIFY_MAX = 600, 20   # agent notifications per caller per window
+MAX_OPEN_PROMPTS = 2             # promptme calls one caller may have waiting for an answer
+PROMPT_TIMEOUT_S = (10, 3600)    # bounds of a promptme timeout
+NOTIFY_LIMITS = {"title": 200, "description": 2000, "codeblock": 3000}
+NOTIFY_STATUS = {"success": "✅", "info": "ℹ️", "warning": "⚠️", "error": "❌"}
 
+WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
@@ -92,6 +98,20 @@ def load_config():
     c.setdefault("max_db_mb", 10240)
     c.setdefault("telegram", {})
     return c
+
+
+def pubkey_fp(line):
+    """SHA256 fingerprint (ssh-keygen format) of an ssh-ed25519 public key line, or None."""
+    parts = str(line or "").split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        return None
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if not blob.startswith(b"\x00\x00\x00\x0bssh-ed25519"):
+        return None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
 def in_tailnet(ip):
@@ -320,7 +340,7 @@ class Gateway:
             exit_code INTEGER, output BLOB, output_truncated INTEGER DEFAULT 0)""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}
-        for col, decl in (("enc", "INTEGER DEFAULT 0"), ("evicted", "INTEGER DEFAULT 0")):
+        for col, decl in (("enc", "INTEGER DEFAULT 0"), ("evicted", "INTEGER DEFAULT 0"), ("caller", "TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE requests ADD COLUMN {col} {decl}")
         self.db.commit()
@@ -346,6 +366,9 @@ class Gateway:
         self.client_nonce = {}
         self.client_msg = {}
         self.client_waiters = collections.Counter()
+        self.notify_times = collections.defaultdict(collections.deque)
+        self.prompts = {}                    # Telegram message id -> {"caller", "event", "reply"}
+        self.prompt_lock = threading.Lock()
         self._load_pending()
 
     # -- settings / policy --
@@ -453,7 +476,10 @@ class Gateway:
     def node_of(self, ip):
         return self.node_info(ip)["id"]
 
-    # -- caller allowlist: a node relays gh calls only after the operator allowed it once --
+    # -- callers: a key relays gh calls only after the operator allowed it once --
+    # A caller is identified by the ssh key sshd accepted (the relay reports its fingerprint). Keys enrolled by
+    # `ghgatectl enroll <worker>` are "worker:<name>"; any other key in the authorized_keys file is "key:<fp>".
+    # The tailscale node ids a caller connected from are kept too: those nodes may never operate the UI.
     def _load_clients(self):
         clients = self.setting("clients")
         if clients is None:
@@ -461,158 +487,245 @@ class Gateway:
             for nid in self.setting("client_nodes") or []:  # daemons before the allowlist registered callers automatically
                 clients[nid] = {"status": "allowed", "first_seen": time.time(), "last_seen": None, "ips": [], "name": "",
                                 "user": "", "host": "", "decided_by": "migrated", "decided_at": time.time()}
-            self.set_setting("clients", clients)
+        for cid, rec in clients.items():
+            # records from node-identified daemons can no longer call (identity is the key) but keep their node off the UI
+            rec.setdefault("kind", "node" if cid.startswith(("node:", "ip:")) else "key")
+            rec.setdefault("nodes", [cid] if rec["kind"] == "node" else [])
+            rec.setdefault("key_fp", "")
+            rec.setdefault("pubkey", "")
+        self.set_setting("clients", clients)
         return clients
 
     def save_clients(self):
         self.set_setting("clients", self.clients)
 
-    def client_record(self, ip, host=""):
-        """The caller's allowlist record; a node seen for the first time starts as pending."""
+    def caller_of_key(self, key_fp):
+        """The caller id an authenticated key maps to."""
+        for cid, rec in self.clients.items():
+            if rec.get("kind") == "worker" and rec.get("key_fp") == key_fp:
+                return cid
+        return "key:" + key_fp
+
+    def resolve_caller(self, name):
+        """A caller id from what an operator typed: an id, or a bare worker name."""
+        name = str(name or "")
+        if name in self.clients:
+            return name
+        if WORKER_NAME_RE.match(name) and "worker:" + name in self.clients:
+            return "worker:" + name
+        return name
+
+    def client_record(self, ip, key_fp, host=""):
+        """(caller id, record copy) for a call; a key seen for the first time starts as pending."""
         info = self.node_info(ip)
-        nid = info["id"]
         with self.client_lock:
-            rec = self.clients.get(nid)
+            cid = self.caller_of_key(key_fp)
+            rec = self.clients.get(cid)
             changed = rec is None
             if changed:
-                rec = {"status": "pending", "first_seen": time.time(), "last_seen": None, "ips": [], "name": "",
-                       "user": "", "host": "", "decided_by": "", "decided_at": None}
-                self.clients[nid] = rec
+                rec = {"status": "pending", "kind": "key", "key_fp": key_fp, "pubkey": "", "first_seen": time.time(),
+                       "last_seen": None, "ips": [], "nodes": [], "name": "", "user": "", "host": "",
+                       "decided_by": "", "decided_at": None}
+                self.clients[cid] = rec
             if ip not in rec["ips"]:
                 rec["ips"] = (rec["ips"] + [ip])[-4:]
                 changed = True
-            for k in ("name", "user"):
+            if info["id"] not in rec["nodes"]:
+                rec["nodes"] = (rec["nodes"] + [info["id"]])[-4:]
+                changed = True
+            for k in ("user",):
                 if info[k] and rec.get(k) != info[k]:
                     rec[k] = info[k]
                     changed = True
+            if rec["kind"] != "worker" and info["name"] and rec.get("name") != info["name"]:
+                rec["name"] = info["name"]
+                changed = True
             if host and rec.get("host") != host:
                 rec["host"] = host
                 changed = True
             rec["last_seen"] = time.time()
             if changed:
                 self.save_clients()
-            return nid, dict(rec)
+            return cid, info["id"], dict(rec)
 
-    def client_status(self, nid):
-        rec = self.clients.get(nid)
+    def enroll(self, name, pubkey, by):
+        """Register a worker's caller key. It starts held: its first call waits until the operator allows it."""
+        if not WORKER_NAME_RE.match(str(name)):
+            return False, "worker names are lowercase letters, digits and dashes"
+        fp = pubkey_fp(pubkey)
+        if not fp:
+            return False, "not an ssh-ed25519 public key"
+        cid = "worker:" + name
+        with self.client_lock:
+            other = next((c for c, r in self.clients.items() if r.get("key_fp") == fp and c != cid), None)
+            if other and self.clients[other].get("kind") == "worker":
+                return False, f"that key is already enrolled as {other}"
+            old = self.clients.get(cid)
+            keep = old and old.get("key_fp") == fp
+            rec = dict(old) if keep else {"status": "pending", "first_seen": time.time(), "last_seen": None, "ips": [],
+                                          "nodes": [], "user": "", "host": "", "decided_by": "", "decided_at": None}
+            rec.update({"kind": "worker", "name": name, "key_fp": fp, "pubkey": pubkey.strip()})
+            self.clients[cid] = rec
+            if other:
+                self.clients.pop(other, None)   # the unenrolled key:<fp> record of the same key becomes this worker
+            self.save_clients()
+            self.client_lock.notify_all()
+        log(f"caller {cid} enrolled by {by} ({fp}){' again, status kept' if keep else ''}")
+        return True, f"{cid} enrolled ({rec['status']})"
+
+    def revoke(self, name, by):
+        """Withdraw a caller: its later calls fail and its waiting approvals are cancelled."""
+        cid = self.resolve_caller(name)
+        with self.client_lock:
+            rec = self.clients.get(cid)
+            if not rec:
+                return False, "unknown caller"
+            rec["status"] = "revoked"
+            rec["decided_by"] = by
+            rec["decided_at"] = time.time()
+            self.save_clients()
+            self.client_nonce.pop(cid, None)
+            self.client_lock.notify_all()
+        voided = self.void_pending(cid, by, "caller revoked")
+        log(f"caller {cid} revoked by {by}, {voided} pending requests cancelled")
+        return True, f"{cid} revoked, {voided} pending requests cancelled"
+
+    def void_pending(self, cid, by, reason):
+        with self.runs_lock:
+            mine = [r.id for r in self.runs.values() if r.status == "pending" and r.req.get("caller") == cid]
+        return sum(1 for rid in mine if self.cancel(rid, by, reason=reason)[0])
+
+    def client_status(self, cid):
+        rec = self.clients.get(cid)
         return rec["status"] if rec else "forgotten"
 
     def clients_view(self):
         with self.client_lock:
             items = sorted(self.clients.items(), key=lambda kv: (kv[1]["status"] != "pending", kv[1].get("first_seen") or 0))
-            return [{"node": nid, **rec} for nid, rec in items]
+            return [{"node": cid, "id": cid, **{k: v for k, v in rec.items() if k != "pubkey"}} for cid, rec in items]
 
     def is_client_node(self, ip):
-        return self.node_of(ip) in self.clients
+        nid = self.node_of(ip)
+        return any(nid in (rec.get("nodes") or []) for rec in self.clients.values())
 
-    def client_label(self, nid, rec=None):
-        rec = rec or self.clients.get(nid) or {}
+    def client_label(self, cid, rec=None):
+        rec = rec or self.clients.get(cid) or {}
+        if rec.get("kind") == "worker":
+            return f"worker <b>{html.escape(rec.get('name') or cid)}</b>"
         name = rec.get("name") or rec.get("host") or ""
-        return f"{html.escape(name)} ({html.escape(nid)})" if name else html.escape(nid)
+        return f"{html.escape(name)} ({html.escape(cid)})" if name else html.escape(cid)
 
-    def decide_client(self, nid, allow, by):
+    def decide_client(self, cid, allow, by):
         new = "allowed" if allow else "denied"
+        cid = self.resolve_caller(cid)
         with self.client_lock:
-            rec = self.clients.get(nid)
+            rec = self.clients.get(cid)
             if not rec:
-                return False, "unknown node"
+                return False, "unknown caller"
             if rec["status"] == new:
-                return True, f"node already {new}"
+                return True, f"caller already {new}"
+            if allow and rec.get("kind") == "node":
+                return False, "this record is a tailnet node from before key identities; it cannot call any more"
             rec["status"] = new
             rec["decided_by"] = by
             rec["decided_at"] = time.time()
             self.save_clients()
-            self.client_nonce.pop(nid, None)
+            self.client_nonce.pop(cid, None)
             self.client_lock.notify_all()
-        log(f"client {nid} {new} by {by}")
-        self.tg_client_update(nid, f"{'✅' if allow else '🚫'} <b>{new.capitalize()}</b> by {html.escape(by)}")
-        return True, f"node {new}"
+        log(f"caller {cid} {new} by {by}")
+        if not allow:
+            self.void_pending(cid, by, "caller denied")
+        self.tg_client_update(cid, f"{'✅' if allow else '🚫'} <b>{new.capitalize()}</b> by {html.escape(by)}")
+        return True, f"caller {new}"
 
-    def forget_client(self, nid):
-        """Drop the record: the node is asked about again on its next call."""
+    def forget_client(self, cid):
+        """Drop the record: the key is asked about again on its next call (an enrolled worker must enroll again)."""
+        cid = self.resolve_caller(cid)
         with self.client_lock:
-            rec = self.clients.pop(nid, None)
-            self.client_nonce.pop(nid, None)
-            self.client_msg.pop(nid, None)
+            rec = self.clients.pop(cid, None)
+            self.client_nonce.pop(cid, None)
+            self.client_msg.pop(cid, None)
             if rec:
                 self.save_clients()
             self.client_lock.notify_all()
         with self.node_lock:
             self.node_cache.clear()
         if rec:
-            log(f"client {nid} forgotten")
+            log(f"caller {cid} forgotten")
         return rec is not None
 
-    def ask_client(self, nid, rec, argv):
-        """One Telegram prompt per unknown node, repeated at most every 10 minutes while it keeps calling."""
+    def ask_client(self, cid, rec, argv):
+        """One Telegram prompt per unknown caller, repeated at most every 10 minutes while it keeps calling."""
         with self.client_lock:
-            nonce = self.client_nonce.setdefault(nid, secrets.token_urlsafe(8))
+            nonce = self.client_nonce.setdefault(cid, secrets.token_urlsafe(8))
         ui = next((u for u in self.ui_urls if "[" not in u), self.ui_urls[0] if self.ui_urls else "")
         link = f'<a href="{html.escape(ui)}/#clients">Open in UI</a>' if ui else "UI not bound"
         cmd = " ".join(policy.redact(argv))
         text = (f"🆕 <b>New caller wants gh access</b>\n\n"
-                f"<b>Node</b> {self.client_label(nid, rec)}\n"
+                f"<b>Caller</b> {self.client_label(cid, rec)}\n"
+                + f"<b>Key</b> <code>{html.escape(rec.get('key_fp') or '?')}</code>\n"
                 + (f"<b>Tailscale user</b> {html.escape(rec['user'])}\n" if rec.get("user") else "")
                 + (f"<b>Host</b> {html.escape(rec['host'])}\n" if rec.get("host") else "")
                 + f"<b>Address</b> {html.escape(', '.join(rec.get('ips') or []))}\n"
                 + f"<b>First call</b>\n<pre>{html.escape(cmd[:300])}</pre>\n"
-                + ("\n⚠️ Not a tailscale node identity (whois failed). Allow only if you know why.\n" if nid.startswith("ip:") else "")
-                + "\nThe call is on hold until you answer (30 min). Allow lets this node relay gh calls under the normal policy; it can never operate the UI."
+                + ("\n⚠️ This key was not enrolled with <code>hive worker setup</code>. Allow only if you know why.\n"
+                   if rec.get("kind") != "worker" else "")
+                + "\nThe call is on hold until you answer (30 min). Allow lets this caller relay gh calls under the normal policy; its node can never operate the UI."
                 + f"\n\n{link}")
-        mid = self.notify("client", text, key="client:" + nid, min_interval=600,
+        mid = self.notify("client", text, key="client:" + cid, min_interval=600,
                           buttons=[[("✅ Allow", f"allowclient:{nonce}"), ("🚫 Deny", f"denyclient:{nonce}")]])
         if mid:
             with self.client_lock:
-                self.client_msg[nid] = (mid, text)
+                self.client_msg[cid] = (mid, text)
 
-    def gate_client(self, conn, nid, argv):
-        """Hold a call from a node that is not allowed yet until the operator answers; False when it must not proceed."""
-        rec = self.clients.get(nid) or {}
-        if rec.get("status") == "denied":
-            log(f"call from denied node {nid}: {policy.redact(argv)}")
-            self.notify("client", f"🚫 <b>Call from a denied node</b>\n<b>Node</b> {self.client_label(nid, rec)}\n"
+    def gate_client(self, conn, cid, argv):
+        """Hold a call from a caller that is not allowed yet until the operator answers; False when it must not proceed."""
+        rec = self.clients.get(cid) or {}
+        if rec.get("status") in ("denied", "revoked", "suspended"):
+            log(f"call from {rec['status']} caller {cid}: {policy.redact(argv)}")
+            self.notify("client", f"🚫 <b>Call from a {rec['status']} caller</b>\n<b>Caller</b> {self.client_label(cid, rec)}\n"
                                   f"<pre>{html.escape(' '.join(policy.redact(argv))[:300])}</pre>\n"
-                                  "Use the UI or <code>ghgatectl allow-client</code> if it should be let in.",
-                        key="denied:" + nid, min_interval=3600)
-            send_frame(conn, F_ERR, f"ghgate: this node ({nid}) was denied access to the gateway by {rec.get('decided_by') or '?'}\n".encode())
+                                  "Use the UI or <code>hive gate allow</code> if it should be let in.",
+                        key="denied:" + cid, min_interval=3600)
+            send_frame(conn, F_ERR, f"ghgate: this caller ({cid}) is {rec['status']} (by {rec.get('decided_by') or '?'})\n".encode())
             send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
             return False
         with self.client_lock:
-            if self.client_waiters[nid] >= MAX_CLIENT_WAITERS:
-                send_frame(conn, F_ERR, f"ghgate: {MAX_CLIENT_WAITERS} calls from this node already wait for the operator to allow it\n".encode())
+            if self.client_waiters[cid] >= MAX_CLIENT_WAITERS:
+                send_frame(conn, F_ERR, f"ghgate: {MAX_CLIENT_WAITERS} calls from this caller already wait for the operator to allow it\n".encode())
                 send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
                 return False
-            self.client_waiters[nid] += 1
+            self.client_waiters[cid] += 1
         wait_s = int(self.cfg.get("approval_timeout_s", 1800))
         try:
-            self.ask_client(nid, rec, argv)
-            send_frame(conn, F_ERR, (f"ghgate: this node ({nid}) is not allowed to use the gateway yet; the operator was asked "
+            self.ask_client(cid, rec, argv)
+            send_frame(conn, F_ERR, (f"ghgate: this caller ({cid}) is not allowed to use the gateway yet; the operator was asked "
                                      f"(Telegram / UI). Waiting up to {wait_s // 60} min for the answer\n").encode())
             deadline = time.time() + wait_s
             while True:
                 with self.client_lock:
-                    st = self.client_status(nid)
+                    st = self.client_status(cid)
                     if st == "pending" and time.time() < deadline:
                         self.client_lock.wait(timeout=min(30, max(0.1, deadline - time.time())))
-                        st = self.client_status(nid)
+                        st = self.client_status(cid)
                 if st != "pending" or time.time() >= deadline:
                     break
                 try:
-                    send_frame(conn, F_ERR, f"ghgate: still waiting for the operator to allow this node ({int(deadline - time.time())}s left)\n".encode())
+                    send_frame(conn, F_ERR, f"ghgate: still waiting for the operator to allow this caller ({int(deadline - time.time())}s left)\n".encode())
                 except Exception:
                     return False
         finally:
             with self.client_lock:
-                self.client_waiters[nid] -= 1
-        rec = self.clients.get(nid) or {}
+                self.client_waiters[cid] -= 1
+        rec = self.clients.get(cid) or {}
         if st == "allowed":
-            send_frame(conn, F_ERR, f"ghgate: node allowed by {rec.get('decided_by') or '?'}\n".encode())
+            send_frame(conn, F_ERR, f"ghgate: caller allowed by {rec.get('decided_by') or '?'}\n".encode())
             return True
         if st == "pending":
-            send_frame(conn, F_ERR, "ghgate: no answer from the operator yet; the call was not run. Retry once the node is allowed\n".encode())
+            send_frame(conn, F_ERR, "ghgate: no answer from the operator yet; the call was not run. Retry once the caller is allowed\n".encode())
             send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
             return False
-        send_frame(conn, F_ERR, (f"ghgate: node {st}" + (f" by {rec['decided_by']}" if rec.get("decided_by") else "") + "\n").encode())
+        send_frame(conn, F_ERR, (f"ghgate: caller {st}" + (f" by {rec['decided_by']}" if rec.get("decided_by") else "") + "\n").encode())
         send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
         return False
 
@@ -629,12 +742,12 @@ class Gateway:
         stdin_store = zpack(keep[:MAX_STORED_STDIN]) if keep else None
         with self.db_lock:
             cur = self.db.execute(
-                """INSERT INTO requests(created_at,status,decision,reason,op,kind,repo,argv,exec_argv,detail,source,host,hints,stdin,stdin_len,enc)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+                """INSERT INTO requests(created_at,status,decision,reason,op,kind,repo,argv,exec_argv,detail,source,host,hints,stdin,stdin_len,enc,caller)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)""",
                 (time.time(), status, decision, reason, req["op"], req["kind"], req["repo"],
                  json.dumps(req["argv_disp"]), json.dumps(req["exec_disp"]), req.get("detail", ""),
                  req["source"], req["host"], json.dumps(req["hints"]),
-                 stdin_store, len(req["stdin"] or b"")))
+                 stdin_store, len(req["stdin"] or b""), req.get("caller", "")))
             self.db.commit()
             return cur.lastrowid
 
@@ -666,7 +779,7 @@ class Gateway:
             self.db.row_factory = None
         return self._dicts(rs)
 
-    SEARCH_COLS = ("exec_argv", "argv", "repo", "op", "reason", "decided_by", "host", "source", "detail")
+    SEARCH_COLS = ("exec_argv", "argv", "repo", "op", "reason", "decided_by", "host", "source", "detail", "caller")
 
     def search(self, q="", status="", repo="", offset=0, limit=50):
         """Paginated history: free text over the command and its metadata, exact status, exact repo."""
@@ -777,13 +890,14 @@ class Gateway:
         q.append(now)
         return False
 
-    def pending_from(self, nid):
+    def pending_from(self, cid):
         with self.runs_lock:
-            return sum(1 for r in self.runs.values() if r.status == "pending" and r.req.get("node") == nid)
+            return sum(1 for r in self.runs.values() if r.status == "pending" and r.req.get("caller") == cid)
 
-    def owns(self, source, row):
-        """Whether the caller at `source` made the request `row` (same tailscale node, v4 and v6 alike)."""
-        return row["source"] == source or self.node_of(row["source"]) == self.node_of(source)
+    @staticmethod
+    def owns(cid, row):
+        """Whether caller `cid` made the request `row`."""
+        return bool(cid) and row.get("caller") == cid
 
     def handle_client(self, conn):
         def fail(text, code=70):
@@ -798,7 +912,10 @@ class Gateway:
                 raise ValueError("not an object")
             if msg.get("v", 1) != 1:
                 raise ValueError("unsupported request version")
-            argv = msg.get("argv")
+            mtype = msg.get("type", "gh")
+            if mtype not in ("gh", "notify"):
+                raise ValueError("unknown request type")
+            argv = msg.get("argv") if mtype == "gh" else []
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
                 raise ValueError("argv must be a list of strings")
             if len(argv) > MAX_ARGV_ITEMS or sum(map(len, argv)) > MAX_ARGV_CHARS or any(len(a) > MAX_ARG_CHARS or "\x00" in a for a in argv):
@@ -815,16 +932,23 @@ class Gateway:
         if stdin is not None and len(stdin) > MAX_STDIN:
             return fail("stdin too large")
         source = str(msg.get("source") or "?")
+        key_fp = msg.get("key_fp")
+        if not isinstance(key_fp, str) or not key_fp.startswith("SHA256:"):
+            return fail("the relay could not tell which key this call authenticated with (sshd ExposeAuthInfo)", EXIT_BLOCKED)
         host = hints.get("host", "")[:80]
-        nid, rec = self.client_record(source, host)
-        if self.rate_limited(nid):
-            return fail(f"rate limit: more than {RATE_MAX} requests in {RATE_WINDOW_S // 60} minutes from {nid}", EXIT_PENDING)
+        cid, nid, rec = self.client_record(source, key_fp, host)
+        if self.rate_limited(cid):
+            return fail(f"rate limit: more than {RATE_MAX} requests in {RATE_WINDOW_S // 60} minutes from {cid}", EXIT_PENDING)
+        if mtype == "notify":
+            if rec["status"] != "allowed":
+                return fail(f"caller {cid} is {rec['status']}; notifications need an allowed caller", EXIT_BLOCKED)
+            return self.handle_notify(conn, msg, cid, rec)
         is_meta = argv[:1] == ["ghgate"]
-        if rec["status"] != "allowed" and not self.gate_client(conn, nid, argv):
+        if rec["status"] != "allowed" and not self.gate_client(conn, cid, argv):
             return
 
         if is_meta:
-            return self.handle_meta(conn, argv[1:], source)
+            return self.handle_meta(conn, argv[1:], cid)
 
         c = policy.classify(argv, hints, stdin)
         exec_argv = c.exec_argv or argv
@@ -832,7 +956,7 @@ class Gateway:
                "exec_disp": [printable(a) for a in policy.redact(exec_argv)], "op": c.op, "kind": c.kind,
                "repo": c.repo, "repos": c.repos, "sensitive": c.sensitive, "detail": printable(c.detail),
                "hints": hints, "stdin": stdin, "stdin_sensitive": policy.stdin_sensitive(argv, stdin),
-               "source": source, "node": nid, "host": host, "classify_reason": c.reason}
+               "source": source, "node": nid, "caller": cid, "host": host, "classify_reason": c.reason}
         if c.kind != policy.DENY:
             ferr = policy.check_files(argv, "/nonexistent")
             if ferr:
@@ -858,8 +982,8 @@ class Gateway:
             self.notify("blocked", f"🚫 <b>Blocked · #{rid}</b>\n\n{desc}\n<b>Why</b> {html.escape(why)}", key="blocked:" + req["op"], min_interval=60)
             return
         with self.admit_lock:
-            if verdict == "approve" and self.pending_from(nid) >= MAX_PENDING_PER_SOURCE:
-                return fail(f"{MAX_PENDING_PER_SOURCE} requests from this node already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
+            if verdict == "approve" and self.pending_from(cid) >= MAX_PENDING_PER_SOURCE:
+                return fail(f"{MAX_PENDING_PER_SOURCE} requests from this caller already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
             rid = self.insert_request(req, "pending" if verdict == "approve" else "running",
                                       "pending" if verdict == "approve" else "auto", why)
             run = Run(rid, req)
@@ -977,8 +1101,8 @@ class Gateway:
             return False, "the gateway is paused; resume it before approving"
         if time.time() - run.created > int(self.cfg.get("approval_timeout_s", 1800)):
             return False, "the request has expired"
-        if (self.clients.get(run.req.get("node") or "") or {}).get("status") != "allowed":
-            return False, "the requesting node is no longer allowed"
+        if (self.clients.get(run.req.get("caller") or "") or {}).get("status") != "allowed":
+            return False, "the requesting caller is no longer allowed"
         c = policy.Classification(run.req["kind"], run.req["op"], repo=run.req.get("repo"),
                                   repos=run.req.get("repos") or [], sensitive=run.req.get("sensitive") or "")
         verdict, why = policy.decide(c, self.policy())
@@ -1016,11 +1140,11 @@ class Gateway:
         self.tg_update(run, f"❌ <b>Denied</b> by {html.escape(by)}" + (f" · {html.escape(reason)}" if reason else ""))
         return True, "denied"
 
-    def cancel(self, rid, by, source=None):
+    def cancel(self, rid, by, caller=None, reason=""):
         run = self.get_run(rid)
         if not run:
             return False, "not an active request"
-        if source is not None and run.req.get("node") != self.node_of(source):
+        if caller is not None and run.req.get("caller") != caller:
             return False, "not your request"
         with run.lock:
             if run.status != "pending":
@@ -1030,7 +1154,7 @@ class Gateway:
             run.decided_by = by
             run.cond.notify_all()
         self.update_request(rid, status="cancelled", decision="cancelled", decided_by=by,
-                            decided_at=time.time(), finished_at=time.time())
+                            decided_at=time.time(), finished_at=time.time(), reason=reason or "cancelled")
         with self.runs_lock:
             self.runs.pop(rid, None)
         self.tg_update(run, f"↩️ <b>Cancelled</b> by {html.escape(by)}")
@@ -1186,8 +1310,99 @@ class Gateway:
             head = f"{icon} <b>{'Done' if code == 0 else 'Failed'} · #{run.id}</b> · {html.escape(run.req['op'])} · exit {code} · {time.time() - start:.1f} s"
             self.notify("done", f"{head}\n{output_summary(run.frames, code)}", reply_to=run.tg_msg)
 
+    # -- agent notifications (alertme / promptme on workers) --
+    def notify_text(self, cid, rec, msg, prompt):
+        """Telegram HTML for an agent's message: the gate's facts first, the agent's words escaped and marked as such."""
+        fields = {k: printable(str(msg.get(k) or ""))[:n] for k, n in NOTIFY_LIMITS.items()}
+        status = msg.get("status") if msg.get("status") in NOTIFY_STATUS else "info"
+        who = html.escape(rec.get("name") or cid)
+        head = f"{'❓' if prompt else '📨'} <b>{'Question' if prompt else 'Message'} from {who}</b> · {NOTIFY_STATUS[status]} {status}"
+        body = [head, "<i>Text below is written by the agent; the gate has not checked it.</i>"]
+        quoted = "\n".join(x for x in (fields["title"], fields["description"]) if x)
+        if quoted:
+            body.append(f"<blockquote>{html.escape(quoted)}</blockquote>")
+        if fields["codeblock"]:
+            body.append(f"<pre>{html.escape(fields['codeblock'])}</pre>")
+        if prompt:
+            body.append(f"Reply to this message to answer {who}.")
+        return "\n".join(body)
+
+    def notify_limited(self, cid):
+        now = time.time()
+        q = self.notify_times[cid]
+        while q and now - q[0] > NOTIFY_WINDOW_S:
+            q.popleft()
+        if len(q) >= NOTIFY_MAX:
+            return True
+        q.append(now)
+        return False
+
+    def handle_notify(self, conn, msg, cid, rec):
+        def fail(text, code):
+            send_frame(conn, F_ERR, f"ghgate: {text}\n".encode())
+            send_frame(conn, F_EXIT, bytes([code]))
+
+        prompt = msg.get("kind") == "prompt"
+        if msg.get("kind") not in ("alert", "prompt"):
+            return fail("notify kind must be alert or prompt", 64)
+        if not str(msg.get("title") or "").strip():
+            return fail("a title is required", 64)
+        if self.notify_limited(cid):
+            return fail(f"more than {NOTIFY_MAX} notifications in {NOTIFY_WINDOW_S // 60} minutes from this caller", EXIT_PENDING)
+        tg = self.cfg.get("telegram") or {}
+        if not tg.get("bot_token") or not tg.get("chat_id") or "notify" in (tg.get("mute") or []):
+            return fail("the gate has no Telegram chat configured for notifications", 69)
+        text = self.notify_text(cid, rec, msg, prompt)
+        if not prompt:
+            mid = self.notify("notify", text)
+            if not mid:
+                return fail("Telegram did not accept the message", 69)
+            send_frame(conn, F_OUT, b"sent\n")
+            return send_frame(conn, F_EXIT, b"\x00")
+        try:
+            timeout = max(PROMPT_TIMEOUT_S[0], min(int(msg.get("timeout") or 300), PROMPT_TIMEOUT_S[1]))
+        except (TypeError, ValueError):
+            return fail("timeout must be a number of seconds", 64)
+        with self.prompt_lock:
+            if sum(1 for p in self.prompts.values() if p["caller"] == cid) >= MAX_OPEN_PROMPTS:
+                return fail(f"{MAX_OPEN_PROMPTS} questions from this caller already wait for an answer", EXIT_PENDING)
+            slot = {"caller": cid, "event": threading.Event(), "reply": None}
+            mid = self.notify("notify", text)
+            if mid:
+                self.prompts[mid] = slot
+        if not mid:
+            return fail("Telegram did not accept the message", 69)
+        try:
+            deadline = time.time() + timeout
+            while not slot["event"].wait(timeout=min(30, max(0.1, deadline - time.time()))):
+                if time.time() >= deadline:
+                    return fail("no answer before the timeout", 2)
+                send_frame(conn, F_ERR, b"")   # keeps the relay connection from idling out
+            send_frame(conn, F_OUT, (slot["reply"] + "\n").encode())
+            send_frame(conn, F_EXIT, b"\x00")
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+        finally:
+            with self.prompt_lock:
+                self.prompts.pop(mid, None)
+
+    def tg_reply(self, message, by):
+        """An approver's text reply to an open question: it goes back to the waiting agent."""
+        to = (message.get("reply_to_message") or {}).get("message_id")
+        text = message.get("text")
+        if not isinstance(text, str) or to is None:
+            return False
+        with self.prompt_lock:
+            slot = self.prompts.get(to)
+            if not slot or slot["event"].is_set():
+                return False
+            slot["reply"] = text[:4000]
+            slot["event"].set()
+        log(f"prompt {to} answered by {by} for {slot['caller']}")
+        return True
+
     # -- meta commands (gh ghgate ...) --
-    def handle_meta(self, conn, args, source):
+    def handle_meta(self, conn, args, caller):
         def out(s):
             send_frame(conn, F_OUT, s.encode())
 
@@ -1197,7 +1412,7 @@ class Gateway:
         sub = args[0] if args else "status"
         if sub == "status":
             info = self.setting("paused_info") or {}
-            pend = [r for r in self.rows(100, "pending") if self.owns(source, r)]
+            pend = [r for r in self.rows(100, "pending") if self.owns(caller, r)]
             out(f"gateway: {'PAUSED' if self.paused else 'active'}" + (f" (by {info.get('by')} {info.get('reason','')})" if self.paused else "") + "\n")
             out(f"account: {self.account or '?'}\npending: {len(pend)}\nui: {' '.join(self.ui_urls)}\n")
             pol = self.policy()
@@ -1209,7 +1424,7 @@ class Gateway:
             return done()
         if sub == "list":
             n = min(int(args[1]), 500) if len(args) > 1 and args[1].isdecimal() and args[1].isascii() and len(args[1]) <= 4 else 20
-            for r in reversed([r for r in self.rows(1000) if self.owns(source, r)][:n]):
+            for r in reversed([r for r in self.rows(1000) if self.owns(caller, r)][:n]):
                 ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
                 ec = "" if r["exit_code"] is None else f" exit={r['exit_code']}"
                 out(f"#{r['id']:<5} {ts} {r['status']:<9} {r['decision'] or '':<9}{ec:<9} {r['repo'] or '-':<32} {r['cmdline'][:100]}\n")
@@ -1217,16 +1432,16 @@ class Gateway:
         if sub in ("wait", "show", "cancel") and len(args) > 1 and args[1].isdigit():
             rid = int(args[1])
             if sub == "cancel":
-                ok, why = self.cancel(rid, f"client {source}", source=source)
+                ok, why = self.cancel(rid, caller, caller=caller)
                 send_frame(conn, F_ERR, f"ghgate: #{rid}: {why}\n".encode())
                 return done(0 if ok else 1)
             run = self.get_run(rid)
-            if run and run.req.get("node") != self.node_of(source):
+            if run and run.req.get("caller") != caller:
                 send_frame(conn, F_ERR, f"ghgate: #{rid} is not your request\n".encode())
                 return done(EXIT_BLOCKED)
             if sub == "show" or (sub == "wait" and run is None):
                 r = self.row(rid)
-                if not r or not self.owns(source, r):
+                if not r or not self.owns(caller, r):
                     send_frame(conn, F_ERR, f"ghgate: no request #{rid} of yours\n".encode())
                     return done(1)
                 if sub == "show":
@@ -1411,7 +1626,7 @@ class Gateway:
                 self.tg_api("deleteWebhook")
                 log(f"telegram: polling for button presses, approvers={sorted(approvers)}")
                 state = "on"
-            params = {"timeout": 50, "allowed_updates": ["callback_query"]}
+            params = {"timeout": 50, "allowed_updates": ["callback_query", "message"]}
             if offset is not None:
                 params["offset"] = offset
             res = self.tg_api("getUpdates", _timeout=65, _retries=1, **params)
@@ -1421,6 +1636,15 @@ class Gateway:
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
                 cq = upd.get("callback_query")
+                m = upd.get("message")
+                if m and not cq:
+                    uid = str((m.get("from") or {}).get("id"))
+                    if uid in approvers and str((m.get("chat") or {}).get("id", "")) == str(tg.get("chat_id", "")):
+                        who = (m.get("from") or {}).get("username") or uid
+                        if self.tg_reply(m, f"telegram:{who}"):
+                            self.tg_api("sendMessage", chat_id=tg["chat_id"], text="↩️ answer delivered",
+                                        reply_to_message_id=m.get("message_id"))
+                    continue
                 if not cq:
                     continue
                 uid = str(cq.get("from", {}).get("id"))
@@ -1519,6 +1743,12 @@ class Gateway:
         if op in ("allow_client", "deny_client"):
             ok, why = self.decide_client(str(cmd.get("node")), op == "allow_client", cmd.get("by", by))
             return {"ok": ok, "msg": why, "clients": self.clients_view()}
+        if op == "enroll":
+            ok, why = self.enroll(str(cmd.get("name") or ""), str(cmd.get("pubkey") or ""), cmd.get("by", by))
+            return {"ok": ok, "msg": why}
+        if op == "revoke":
+            ok, why = self.revoke(str(cmd.get("name") or ""), cmd.get("by", by))
+            return {"ok": ok, "msg": why}
         if op == "forget_client":
             ok = self.forget_client(str(cmd.get("node")))
             return {"ok": ok, "msg": "forgotten" if ok else "unknown node", "clients": self.clients_view()}
@@ -1714,7 +1944,7 @@ class UIHandler(BaseHTTPRequestHandler):
             return False, "forbidden"
         if not self.gw.cfg.get("allow_self_approval"):
             nid = self.gw.node_of(ip)
-            if nid in self.gw.clients:
+            if self.gw.is_client_node(ip):
                 return False, "this host is a gh client of the gateway, not an operator"
             if in_tailnet(ip) and nid.startswith("ip:"):
                 # without the node identity a gh client could not be told apart from an operator: fail closed

@@ -298,7 +298,7 @@ function showLogin(mode) {
   const setup = mode === 'unset';
   $('#login-form').classList.toggle('hidden', setup); $('#setup-form').classList.toggle('hidden', !setup);
   $('#login-title').textContent = setup ? 'First access' : 'Operator login';
-  $('#login-msg').textContent = setup ? 'No operator password yet. Enter the setup code the gateway sent to Telegram (or journalctl -u ghgate on bob) and choose a password.' : 'This gateway relays gh for the tailnet. Log in to review and approve calls.';
+  $('#login-msg').textContent = setup ? 'No operator password yet. Enter the setup code the gateway sent to Telegram (or journalctl -u ghgate on the gate) and choose a password.' : 'This gateway relays gh for the tailnet. Log in to review and approve calls.';
 }
 async function refresh(withCalls) {
   try {

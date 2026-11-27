@@ -2,7 +2,7 @@
 # install-worker.sh - Internal script run ON the worker during hive worker setup
 # Not a user-facing command. Called by worker.sh via SSH.
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CONFIG_DIR="/etc/hive"
@@ -11,7 +11,6 @@ BIN_DIR="/usr/local/bin"
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
@@ -121,7 +120,8 @@ mkdir -p "$NVM_DIR"
 if [ ! -f "$NVM_DIR/nvm.sh" ]; then
     curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | NVM_DIR="$NVM_DIR" bash
 fi
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+# shellcheck disable=SC1091
+\. "$NVM_DIR/nvm.sh"
 nvm install 24
 nvm use 24
 nvm alias default 24
@@ -298,27 +298,41 @@ fi
 
 log_info "Installing agent tools..."
 mkdir -p "$CONFIG_DIR/tools"
-mkdir -p "$CONFIG_DIR/pending_prompts"
 
-# Install hive (needed for repo apply)
+# hive itself (repo apply runs on the worker)
 cp -r "$SCRIPT_DIR/tools/hive" "$CONFIG_DIR/tools/"
 cp -r "$SCRIPT_DIR/tools/repo" "$CONFIG_DIR/tools/"
-cp "$SCRIPT_DIR/hive" "$BIN_DIR/hive"
-chmod +x "$BIN_DIR/hive"
+install -m 755 "$SCRIPT_DIR/hive" "$BIN_DIR/hive"
 
-# Standalone commands -> /usr/local/bin/
-install -m 755 "$SCRIPT_DIR/tools/telegram-bot/alertme" "$BIN_DIR/alertme"
-install -m 755 "$SCRIPT_DIR/tools/telegram-bot/promptme" "$BIN_DIR/promptme"
-install -m 755 "$SCRIPT_DIR/tools/telegram-bot/tgsetup" "$BIN_DIR/tgsetup"
 install -m 755 "$SCRIPT_DIR/tools/codex-account/codex-account" "$BIN_DIR/codex-account"
 install -m 755 "$SCRIPT_DIR/tools/claude-account/claude-account" "$BIN_DIR/claude-account"
 
-# Telegram bot service
-cp "$SCRIPT_DIR/tools/telegram-bot/agent_telegram_bot.py" "$CONFIG_DIR/"
-python3 -m venv "$CONFIG_DIR/venv"
-"$CONFIG_DIR/venv/bin/pip" install -q python-telegram-bot aiofiles
-cp "$SCRIPT_DIR/tools/telegram-bot/agent-telegram-bot.service" /etc/systemd/system/
-systemctl daemon-reload
+# A worker from before the gate ran its own Telegram bot with the shared credentials: remove it
+if [ -f /etc/systemd/system/agent-telegram-bot.service ]; then
+    systemctl disable --now agent-telegram-bot >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/agent-telegram-bot.service "$BIN_DIR/tgsetup"
+    rm -rf "$CONFIG_DIR/venv" "$CONFIG_DIR/pending_prompts" "$CONFIG_DIR/agent_telegram_bot.py" "$CONFIG_DIR/telegram_config.json"
+    systemctl daemon-reload
+    log_success "Removed the old per-worker Telegram bot and its credentials"
+fi
+
+# ---- Gate client ----
+# gh, alertme and promptme relay to the gate over ssh as user ghclient, with a caller key that never leaves
+# this machine. `hive worker enroll` (part of setup) writes the ssh config and the gate's pinned host key.
+
+log_info "Installing the gate client..."
+GATE_DIR="$CONFIG_DIR/gate"
+install -d -m 755 "$GATE_DIR"
+if [ ! -f "$GATE_DIR/caller_ed25519" ]; then
+    ssh-keygen -q -t ed25519 -N "" -C "hive-worker:${WORKER_NAME:-$(hostname)}" -f "$GATE_DIR/caller_ed25519"
+fi
+chown worker:worker "$GATE_DIR/caller_ed25519" "$GATE_DIR/caller_ed25519.pub"
+chmod 600 "$GATE_DIR/caller_ed25519"
+touch "$GATE_DIR/known_hosts"
+install -m 755 "$SCRIPT_DIR/gate/gh-wrapper.sh" "$BIN_DIR/gh"
+install -m 755 "$SCRIPT_DIR/tools/notify/notify" "$BIN_DIR/alertme"
+install -m 755 "$SCRIPT_DIR/tools/notify/notify" "$BIN_DIR/promptme"
+log_success "gh, alertme, promptme (relay to the gate once the manager enrolls this worker)"
 
 log_success "All agent tools installed"
 

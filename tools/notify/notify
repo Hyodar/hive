@@ -1,0 +1,64 @@
+#!/bin/bash
+# alertme / promptme: send a message to the operator's Telegram through the hive gate.
+# The gate knows this worker by its caller key and marks the text as written by an agent.
+set -euo pipefail
+
+mode=alert
+[ "$(basename "$0")" = promptme ] && mode=prompt
+host="${GHGATE_HOST:-hive-gate}"
+title=""
+description=""
+codeblock=""
+status=info
+timeout=300
+
+usage() {
+    cat <<USAGE
+Usage: $(basename "$0") --title <text> [--description <text>] [--codeblock <text>] [--status <s>]$([ "$mode" = prompt ] && echo " [--timeout <s>]")
+
+Sends a message to the operator's Telegram chat through the hive gate.
+  --title, -t        title (required)
+  --description, -d  longer text
+  --codeblock, -c    preformatted text
+  --status, -s       success | info | warning | error (default: info)
+USAGE
+    if [ "$mode" = prompt ]; then
+        cat <<USAGE
+  --timeout, -T      seconds to wait for the reply (default: 300, at most 3600)
+
+The operator's reply is printed on stdout. Exit 0 with a reply, 2 on timeout, other codes on errors.
+USAGE
+    fi
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --title|-t) title="${2:?}"; shift 2 ;;
+        --description|--desc|-d) description="${2:?}"; shift 2 ;;
+        --codeblock|--code|-c) codeblock="${2:?}"; shift 2 ;;
+        --status|-s) status="${2:?}"; shift 2 ;;
+        --timeout|--time|-T)
+            [ "$mode" = prompt ] || { usage >&2; exit 64; }
+            timeout="${2:?}"; shift 2 ;;
+        --help|-h) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 64 ;;
+    esac
+done
+
+[ -n "$title" ] || { echo "Error: --title is required" >&2; exit 64; }
+case "$status" in success|info|warning|error) ;; *) echo "Error: bad --status '$status'" >&2; exit 64 ;; esac
+[[ "$timeout" =~ ^[0-9]+$ ]] || { echo "Error: --timeout must be a number of seconds" >&2; exit 64; }
+
+payload=$(N_KIND="$mode" N_TITLE="$title" N_DESC="$description" N_CODE="$codeblock" N_STATUS="$status" N_TIMEOUT="$timeout" \
+    python3 -I -c '
+import base64, json, os
+e = os.environ
+d = {"v": 1, "type": "notify", "kind": e["N_KIND"], "title": e["N_TITLE"], "description": e["N_DESC"],
+     "codeblock": e["N_CODE"], "status": e["N_STATUS"], "timeout": int(e["N_TIMEOUT"])}
+print(base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("="))
+')
+
+rc=0
+ssh -T -n -o BatchMode=yes "$host" "ghgate $payload" || rc=$?
+[ "$rc" = 255 ] && echo "$(basename "$0"): ssh to the gate ($host) failed" >&2
+exit "$rc"

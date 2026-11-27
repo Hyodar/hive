@@ -40,9 +40,9 @@ done
 install -m 644 ghgate.service /etc/systemd/system/ghgate.service
 install -m 644 sshd-ghgate.conf /etc/ssh/sshd_config.d/10-ghgate.conf
 install -d -m 755 /etc/systemd/journald.conf.d
-install -m 644 bob-etc/journald-ghgate.conf /etc/systemd/journald.conf.d/ghgate.conf
-install -m 644 bob-etc/sysctl-ghgate.conf /etc/sysctl.d/90-ghgate.conf
-install -m 644 bob-etc/gai.conf /etc/gai.conf
+install -m 644 etc/journald-ghgate.conf /etc/systemd/journald.conf.d/ghgate.conf
+install -m 644 etc/sysctl-ghgate.conf /etc/sysctl.d/90-ghgate.conf
+install -m 644 etc/gai.conf /etc/gai.conf
 sysctl -q --system >/dev/null
 sshd -t
 systemctl daemon-reload
@@ -50,4 +50,4 @@ systemctl enable --now ghgate >/dev/null
 systemctl restart ghgate
 systemctl reload ssh
 systemctl restart systemd-journald
-echo "ghgate installed (firewall: review bob-etc/nftables.conf, then: nft -f /etc/nftables.conf after copying it)"
+echo "ghgate installed (firewall: review etc/nftables.conf, then: nft -f /etc/nftables.conf after copying it)"

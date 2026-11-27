@@ -1,10 +1,13 @@
 #!/usr/bin/python3 -I
 """ssh forced command for the ghclient user: relays one gh invocation to ghgated.
 
-SSH_ORIGINAL_COMMAND = "ghgate <base64url json>" with keys argv, hints, stdin (bool), wait.
+SSH_ORIGINAL_COMMAND = "ghgate <base64url json>" with keys type, argv, hints, stdin (bool), wait.
 stdin (if requested) is read to EOF and forwarded. Output frames are written to fd 1/2.
+The relay adds what only sshd knows: the caller's address and the fingerprint of the key it
+authenticated with (ExposeAuthInfo), overwriting anything the caller put in those fields.
 """
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -22,6 +25,28 @@ def die(msg, code=70):
     sys.exit(code)
 
 
+def auth_key_fp(path: str) -> str | None:
+    """SHA256 fingerprint (ssh-keygen format) of the one public key sshd accepted, from the ExposeAuthInfo file."""
+    if not path:
+        return None
+    keys = []
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "publickey":
+                    keys.append(parts[2])
+    except OSError:
+        return None
+    if len(keys) != 1:
+        return None
+    try:
+        blob = base64.b64decode(keys[0], validate=True)
+    except ValueError:
+        return None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
 def main():
     orig = os.environ.get("SSH_ORIGINAL_COMMAND", "")
     parts = orig.split(None, 1)
@@ -35,6 +60,7 @@ def main():
         die("bad payload", 64)
     conn_info = os.environ.get("SSH_CONNECTION", "").split()
     req["source"] = conn_info[0] if conn_info else "?"
+    req["key_fp"] = auth_key_fp(os.environ.get("SSH_USER_AUTH", ""))
     if req.get("stdin"):
         signal.signal(signal.SIGALRM, lambda *_: die(f"stdin not closed within {STDIN_DEADLINE_S} s", 65))
         signal.alarm(STDIN_DEADLINE_S)

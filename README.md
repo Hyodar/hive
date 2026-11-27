@@ -7,9 +7,11 @@ There are three roles. The **manager** is your laptop: it keeps the worker regis
 ## Quick start
 
 ```bash
-sudo ./hive init                                    # manager
+sudo ./hive gate init                               # on the gate VM
+sudo ./hive init && hive gate use <gate-address>    # on the manager
 hive worker setup root@<ip> --name <name>           # worker (add --desktop for a GUI)
-hive repo send <name> && hive repo fetch <name>     # from inside a repository
+hive gate allow <name>                              # let the worker's gh calls through
+hive repo send <name>                               # from inside a repository
 ```
 
-The gate is set up from [gate/SETUP.md](gate/SETUP.md). Details: [workers](docs/workers.md), [repositories](tools/repo/README.md), [gate](gate/README.md).
+Details: [gate](docs/gate.md), [workers](docs/workers.md), [repositories](tools/repo/README.md).

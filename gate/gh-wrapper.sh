@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# gh gateway client: every `gh` invocation runs on bob through ghgate.
-# Env: GHGATE_HOST (ssh host alias, default ghgate-bob), GHGATE_WAIT (seconds to wait for approval, default 100).
-set -u
-host="${GHGATE_HOST:-ghgate-bob}"
+# gh shim on hive workers: every `gh` invocation runs on the gate.
+# Env: GHGATE_HOST (ssh host alias, default hive-gate), GHGATE_WAIT (seconds to wait for approval, default 100).
+set -uo pipefail
+host="${GHGATE_HOST:-hive-gate}"
 
 repo="${GH_REPO:-}"
 if [ -z "$repo" ]; then
@@ -41,16 +41,16 @@ import base64, json, os, socket, sys
 h = {"repo": os.environ.get("GHGATE_REPO", ""), "branch": os.environ.get("GHGATE_BRANCH", ""),
      "cols": os.environ.get("GHGATE_COLS", ""), "tty": os.environ.get("GHGATE_TTY") == "1",
      "host": socket.gethostname()}
-d = {"v": 1, "argv": sys.argv[1:], "hints": h, "stdin": os.environ.get("GHGATE_STDIN") == "1",
+d = {"v": 1, "type": "gh", "argv": sys.argv[1:], "hints": h, "stdin": os.environ.get("GHGATE_STDIN") == "1",
      "wait": int(os.environ.get("GHGATE_WAIT") or 100)}
 print(base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("="))
 ' "$@") || { echo "ghgate: failed to build request" >&2; exit 70; }
 
+rc=0
 if [ $want_stdin = 1 ]; then
-  ssh -T -o BatchMode=yes "$host" "ghgate $payload"
+  ssh -T -o BatchMode=yes "$host" "ghgate $payload" || rc=$?
 else
-  ssh -T -n -o BatchMode=yes "$host" "ghgate $payload"
+  ssh -T -n -o BatchMode=yes "$host" "ghgate $payload" || rc=$?
 fi
-rc=$?
-[ $rc = 255 ] && echo "ghgate: ssh to $host failed (bob down, tailscale off, or key rejected)" >&2
+[ $rc = 255 ] && echo "ghgate: ssh to $host failed (gate down, tailscale off, or key rejected)" >&2
 exit $rc
