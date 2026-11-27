@@ -12,6 +12,7 @@ once and two deciders cannot both win. `unknown` means a write may or may not ha
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -36,6 +37,19 @@ COLUMNS = (("enc", "INTEGER DEFAULT 0"), ("evicted", "INTEGER DEFAULT 0"), ("cal
 JSON_FIELDS = ("argv", "exec_argv", "hints", "params", "preconditions", "facts", "receipt", "agent_text")
 
 
+GENESIS = "0" * 64
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def audit_hash(entry):
+    """sha256 over the canonical JSON of an entry without its hash and signature; the verifier recomputes it."""
+    body = {k: entry[k] for k in ("seq", "ts", "event", "request_id", "data", "prev")}
+    return hashlib.sha256(canonical(body).encode()).hexdigest()
+
+
 def zpack(b):
     return zlib.compress(b, 6) if b else b
 
@@ -58,6 +72,8 @@ class Store:
             stdin BLOB, stdin_len INTEGER,
             exit_code INTEGER, output BLOB, output_truncated INTEGER DEFAULT 0)""")
         self.db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS audit (
+            seq INTEGER PRIMARY KEY, ts REAL, event TEXT, request_id INTEGER, data TEXT, prev TEXT, hash TEXT, sig TEXT)""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS request_files (
             request_id INTEGER, ref TEXT, name TEXT, size INTEGER, data BLOB, PRIMARY KEY (request_id, ref))""")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}
@@ -227,6 +243,30 @@ class Store:
             rs = self.db.execute(f"SELECT * FROM requests{sql} ORDER BY id DESC LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
             self.db.row_factory = None
         return {"rows": [self._light(r) for r in rs], "total": total, "offset": offset, "limit": limit}
+
+    # -- audit log: append-only, each entry hashed over the previous one and signed --
+    def audit(self, event, request_id, data, sign):
+        """Append an entry; `sign(bytes) -> str` signs its hash. Returns the entry."""
+        with self.lock:
+            last = self.db.execute("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+            seq, prev = (last[0] + 1, last[1]) if last else (1, GENESIS)
+            entry = {"seq": seq, "ts": round(time.time(), 6), "event": event, "request_id": request_id, "data": data, "prev": prev}
+            h = audit_hash(entry)
+            try:
+                sig = sign(h.encode())
+            except Exception:
+                sig = ""
+            self.db.execute("INSERT INTO audit VALUES(?,?,?,?,?,?,?,?)",
+                            (seq, entry["ts"], event, request_id, canonical(data), prev, h, sig))
+            self.db.commit()
+        return {**entry, "hash": h, "sig": sig}
+
+    def audit_entries(self, after=0, limit=None):
+        with self.lock:
+            rows = self.db.execute("SELECT seq, ts, event, request_id, data, prev, hash, sig FROM audit WHERE seq > ? ORDER BY seq"
+                                   + (" LIMIT ?" if limit else ""), (after, limit) if limit else (after,)).fetchall()
+        return [{"seq": r[0], "ts": r[1], "event": r[2], "request_id": r[3], "data": json.loads(r[4]), "prev": r[5],
+                 "hash": r[6], "sig": r[7]} for r in rows]
 
     # -- retention --
     def prune(self, days, cap_bytes, log):

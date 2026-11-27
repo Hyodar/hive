@@ -36,13 +36,23 @@ Every call becomes a request stored in the gate's SQLite database before anythin
 
 A write that times out or loses its connection to GitHub ends as `unknown`: the gate cannot tell whether GitHub applied it, so it does not try again on its own. Check GitHub, then settle it with `hive gate reconcile <id> done|failed` or send it again with `hive gate retry <id>`, which creates a new request judged afresh. The shim gives every call a request id and repeats it when ssh drops, so a retry after a lost connection attaches to the request the gate already has instead of sending it twice.
 
+## Pushes and receipts
+
+Workers push through the gate too, without ever holding a token. `gh ghgate push` in a worker's clone sends the commits GitHub does not have yet as a git bundle; the gate unbundles them into a mirror, checks that they fast-forward the branch, and re-signs every new commit with a key that belongs to that worker and lives only on the gate, keeping tree, author and message and naming you as committer. The approval message then shows what the gate computed itself (how many commits, which files, the new head), and the push goes out bound to the branch tip you approved against. To have GitHub mark these commits Verified, add each worker's key to your account as a signing key (`hive gate signing-key <worker>` prints it) and set `signing.committer_name` and `signing.committer_email` in the gate's config to a verified address of that account.
+
+Every write that runs leaves a receipt signed with the gate's own key: which worker asked, under which policy version, the digest of the request you approved, who approved it and when, and what happened, including the mapping from the worker's commits to the signed ones for a push. `hive gate receipt <id> --verify` prints one and checks its signature against the gate key that `hive gate use` pinned on the manager.
+
+## Audit log
+
+The gate also keeps an append-only log of everything it decides: each request as it arrives, every state change, caller decisions, policy changes and pauses. Each entry carries the hash of the one before and a signature by the gate key, so removing, reordering or editing an entry breaks the chain. `hive gate verify` fetches the log and checks the whole chain and every signature on the manager, offline, against the pinned key; a gate that rewrote its history together with its key would fail that check as well.
+
 ## Containment
 
 `hive worker suspend <name>` is the button for a worker you no longer trust. The gate marks the caller suspended so every call fails, cancels its waiting requests and drops its tailnet addresses in the gate's firewall, which also cuts open sessions; the same happens from the suspend button in the web UI. The manager then switches the worker's own egress filter to replies-to-ssh-only, which only helps against an agent that has not taken root, since one that has can undo it. `hive worker resume <name>` reverses both. For a worker that must not come back, `hive worker rm` revokes its key for good.
 
 ## Operating it
 
-From the manager, `hive gate status`, `hive gate log`, `hive gate show <id>`, `hive gate approve <id> [digest]`, `hive gate reject <id> [why]`, `hive gate reconcile` and `hive gate retry` wrap `ghgatectl` over ssh as root; `hive gate policy` prints the policy and `hive gate policy edit` opens it in an editor on the gate. Anything else `ghgatectl` offers is reachable as `hive gate ctl <args>`. The web UI at `http://<gate>:8484` shows pending requests, callers, the policy and the history; its first visit asks for the setup code the daemon sends to Telegram (also in `journalctl -u ghgate`) and a password.
+From the manager, `hive gate status`, `hive gate log`, `hive gate show <id>`, `hive gate approve <id> [digest]`, `hive gate reject <id> [why]`, `hive gate reconcile` and `hive gate retry` wrap `ghgatectl` over ssh as root; `hive gate policy` prints the policy and `hive gate policy edit` opens it in an editor on the gate. Anything else `ghgatectl` offers is reachable as `hive gate ctl <args>`. `hive gate receipt`, `hive gate verify` and `hive gate signing-key` are described above. The web UI at `http://<gate>:8484` shows pending requests, callers, the policy and the history; its first visit asks for the setup code the daemon sends to Telegram (also in `journalctl -u ghgate`) and a password.
 
 ## `/etc/ghgate/config.json`
 
@@ -57,6 +67,7 @@ Edit it as root, then `ghgatectl reload`.
 | `allow_self_approval` | `false` | lets caller nodes use the UI and approve their own calls; leave it off |
 | `retention_days` | `180` | requests older than this are deleted hourly |
 | `max_db_mb` | `10240` | cap on live database data; the oldest stored outputs are evicted first |
+| `signing.committer_name`, `signing.committer_email` | empty | committer of commits the gate re-signs for pushes; use a verified email of the GitHub account |
 | `telegram.bot_token` | empty | bot dedicated to the gate |
 | `telegram.chat_id` | empty | chat that receives the messages |
 | `telegram.approver_ids` | `[]` | Telegram user ids whose button presses and replies count; empty means the user of a private `chat_id` |

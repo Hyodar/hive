@@ -57,6 +57,8 @@ class Spec:
     target: str | None = None       # "pr" or "issue": the first positional names it
     sensitive: str = ""             # non-empty: needs a human even where the policy allows writes
     out: bool = False               # accepts --json/--jq/--template
+    runner: str = "gh"              # "gate": the gate carries it out itself (git pushes), not gh
+    required: tuple = ()            # flags that must be given
 
 
 @dataclass
@@ -204,6 +206,11 @@ OPS = {s.name: s for s in (
          Flag("--limit", "-L", "int"), Flag("--author", None, "login"), Flag("--hash", None, "sha"),
          pos_rest="query", scope="search", out=True),
     spec("auth status", READ, Flag("--active", "-a"), scope="unscoped"),
+    # carried out by the gate itself: `gh ghgate push` on a worker sends these two
+    spec("git-ls-remote", READ, runner="gate"),
+    spec("git-push", WRITE, Flag("--branch", None, "branch"), Flag("--head", None, "sha"), Flag("--bundle", None, "file"),
+         Flag("--tag", None, "branch"), Flag("--tag-message", None, "line"), runner="gate",
+         required=("--branch", "--head", "--bundle")),
 )}
 
 # commands gh has that the gate never runs, with the reason it gives
@@ -303,8 +310,8 @@ def _qualifier_repos(terms):
     """(repos named by repo: qualifiers, whether any qualifier widens the search to an owner)."""
     repos, wide = [], False
     for t in terms:
-        for m in re.finditer(r"(?:^|\s)(repo|org|user|owner):(\S+)", t):
-            if m.group(1) == "repo":
+        for m in re.finditer(r"(?:^|\s)-?(repo|org|user|owner):(\S+)", t, re.I):
+            if m.group(1).lower() == "repo":
                 r = norm_repo(m.group(2).strip('"'))
                 repos.append(r or "?/?")
             else:
@@ -457,6 +464,13 @@ def _finish(sp, path, params, norm_pos, raw_pos, hints, used):
     if sp.target and norm_pos:
         t = norm_pos[0]
         target = {sp.target: t} if isinstance(t, int) else {"branch": t["branch"]}
+    missing = [f for f in sp.required if f not in params]
+    if missing:
+        return Refusal(name, f"{name} needs {', '.join(missing)}")
+    if name == "git-push":
+        if not re.match(r"^[0-9a-f]{40}$", params["--head"]):
+            return Refusal(name, "--head must be a full commit sha")
+        target = {"branch": params["--branch"]}
     if sp.kind == WRITE and sp.target and not isinstance(norm_pos[0] if norm_pos else None, int):
         return Refusal(name, f"name the {sp.target} by number for writes")
     if name == "pr create":

@@ -146,18 +146,20 @@ command -v codex &>/dev/null || npm install -g @openai/codex
 command -v amp &>/dev/null || npm install -g @anthropic-ai/amp
 log_success "claude, codex, amp"
 
-log_info "Creating sandboxless wrappers..."
+log_info "Creating sandboxless wrappers (recorded by hive-record)..."
+install -m 755 "$SCRIPT_DIR/tools/flight/hive-record" "$BIN_DIR/hive-record"
+install -d -m 1777 /var/log/hive/sessions
 cat > "$BIN_DIR/xclaude" << 'EOF'
 #!/bin/bash
-exec claude --dangerously-skip-permissions "$@"
+exec hive-record run claude --dangerously-skip-permissions "$@"
 EOF
 cat > "$BIN_DIR/xcodex" << 'EOF'
 #!/bin/bash
-exec codex --dangerously-bypass-approvals-and-sandbox -m "gpt-5.2-codex xhigh" "$@"
+exec hive-record run codex --dangerously-bypass-approvals-and-sandbox -m "gpt-5.2-codex xhigh" "$@"
 EOF
 cat > "$BIN_DIR/xamp" << 'EOF'
 #!/bin/bash
-exec amp --dangerously-allow-all "$@"
+exec hive-record run amp --dangerously-allow-all "$@"
 EOF
 chmod +x "$BIN_DIR/xclaude" "$BIN_DIR/xcodex" "$BIN_DIR/xamp"
 log_success "xclaude, xcodex, xamp"
@@ -179,23 +181,15 @@ WORKER_CLAUDE_DIR="/home/worker/.claude"
 mkdir -p "$WORKER_CLAUDE_DIR"
 
 CLAUDE_SETTINGS="$WORKER_CLAUDE_DIR/settings.json"
-if [ -f "$CLAUDE_SETTINGS" ]; then
-    # Merge dev-browser into existing settings
-    jq '.mcpServers["dev-browser"] = {"command": "dev-browser"}' "$CLAUDE_SETTINGS" > "$CLAUDE_SETTINGS.tmp" \
-        && mv "$CLAUDE_SETTINGS.tmp" "$CLAUDE_SETTINGS"
-else
-    cat > "$CLAUDE_SETTINGS" << 'MCPEOF'
-{
-  "mcpServers": {
-    "dev-browser": {
-      "command": "dev-browser"
-    }
-  }
-}
-MCPEOF
-fi
+[ -f "$CLAUDE_SETTINGS" ] || echo '{}' > "$CLAUDE_SETTINGS"
+# dev-browser MCP, and the flight recorder's hook that logs every Bash tool call of a recorded session
+jq --arg hook "$BIN_DIR/hive-record hook" '
+    .mcpServers["dev-browser"] = {"command": "dev-browser"}
+    | .hooks.PreToolUse = ([(.hooks.PreToolUse // [])[] | select(any(.hooks[]?; .command == $hook) | not)]
+                           + [{"matcher": "Bash", "hooks": [{"type": "command", "command": $hook}]}])' \
+    "$CLAUDE_SETTINGS" > "$CLAUDE_SETTINGS.tmp" && mv "$CLAUDE_SETTINGS.tmp" "$CLAUDE_SETTINGS"
 chown -R worker:worker "$WORKER_CLAUDE_DIR"
-log_success "Claude MCP configured (dev-browser)"
+log_success "Claude MCP (dev-browser) and session hook configured"
 
 # Configure Codex to use Playwright for browser testing
 log_info "Configuring Codex Playwright instructions..."

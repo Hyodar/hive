@@ -41,9 +41,11 @@ from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gitpush  # noqa: E402
 import ops  # noqa: E402
 import policy  # noqa: E402
-from store import STATES, Store, zpack  # noqa: E402
+import signing  # noqa: E402
+from store import STATES, Store, canonical, zpack  # noqa: E402
 
 CONFIG_PATH = os.environ.get("GHGATE_CONFIG", "/etc/ghgate/config.json")
 STATE_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/ghgate")
@@ -54,6 +56,8 @@ ADMIN_SOCK = os.path.join(RUN_DIR, "admin.sock")
 DB_PATH = os.path.join(STATE_DIR, "ghgate.db")
 POLICY_PATH = os.path.join(STATE_DIR, "policy.json")
 GH_CONFIG_DIR = os.path.join(STATE_DIR, "gh")
+KEY_DIR = os.path.join(STATE_DIR, "keys")
+MIRROR_DIR = os.path.join(STATE_DIR, "git")
 
 F_OUT, F_ERR, F_EXIT = 1, 2, 3
 EXIT_PENDING, EXIT_BLOCKED, EXIT_PAUSED, EXIT_UNKNOWN = 75, 77, 75, 75
@@ -401,6 +405,12 @@ class Gateway:
         self.notify_times = collections.defaultdict(collections.deque)
         self.prompts = {}                    # Telegram message id -> {"caller", "event", "reply"}
         self.prompt_lock = threading.Lock()
+        self.signer = signing.Signer(KEY_DIR)
+        try:
+            # before anything is audited: every entry, the first included, must be signed
+            log(f"gate key {self.signer.ensure()}")
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"no gate signing key: {e}; receipts and audit entries stay unsigned")
         self.recover()
 
     # -- settings / policy --
@@ -445,6 +455,7 @@ class Gateway:
         return bool(self.setting("paused", False))
 
     def set_paused(self, flag, by, reason=""):
+        self.audit("pause", None, paused=bool(flag), by=by, reason=reason)
         self.set_setting("paused", bool(flag))
         self.set_setting("paused_info", {"by": by, "at": time.time(), "reason": reason})
         log(f"{'paused' if flag else 'resumed'} by {by} {reason}")
@@ -462,8 +473,9 @@ class Gateway:
             self._policy_cache = (mtime, pol)
         return self._policy_cache[1]
 
-    def save_policy(self, pol):
+    def save_policy(self, pol, by="daemon"):
         pol = policy.validate_policy(pol)
+        self.audit("policy", None, version=policy.policy_version(pol), by=by)
         tmp = POLICY_PATH + ".tmp"
         with open(tmp, "w") as f:
             json.dump(pol, f, indent=2, sort_keys=True)
@@ -599,6 +611,11 @@ class Gateway:
             self.save_clients()
             self.client_lock.notify_all()
         log(f"caller {cid} enrolled by {by} ({fp}){' again, status kept' if keep else ''}")
+        self.audit("caller", None, caller=cid, action="enroll", key=fp, by=by)
+        try:
+            self.signer.worker_key(name)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            log(f"no signing key for {cid}: {e}")
         return True, f"{cid} enrolled ({rec['status']})"
 
     def revoke(self, name, by):
@@ -616,6 +633,7 @@ class Gateway:
             self.client_lock.notify_all()
         voided = self.void_pending(cid, by, "caller revoked")
         log(f"caller {cid} revoked by {by}, {voided} pending requests cancelled")
+        self.audit("caller", None, caller=cid, action="revoke", by=by)
         return True, f"{cid} revoked, {voided} pending requests cancelled"
 
     def suspend(self, name, by):
@@ -638,6 +656,7 @@ class Gateway:
         voided = self.void_pending(cid, by, "caller suspended")
         self.write_suspended()
         log(f"caller {cid} suspended by {by}, {voided} requests cancelled")
+        self.audit("caller", None, caller=cid, action="suspend", by=by)
         self.notify("client", f"⛔ <b>Suspended</b> {self.client_label(cid)} by {html.escape(by)}; {voided} requests cancelled")
         return True, f"{cid} suspended, {voided} pending requests cancelled"
 
@@ -656,6 +675,7 @@ class Gateway:
             self.client_lock.notify_all()
         self.write_suspended()
         log(f"caller {cid} resumed by {by} ({rec['status']})")
+        self.audit("caller", None, caller=cid, action="resume", by=by)
         return True, f"{cid} resumed ({rec['status']})"
 
     def suspended_addresses(self):
@@ -716,6 +736,7 @@ class Gateway:
             self.client_nonce.pop(cid, None)
             self.client_lock.notify_all()
         log(f"caller {cid} {new} by {by}")
+        self.audit("caller", None, caller=cid, action=new, by=by)
         if not allow:
             self.void_pending(cid, by, "caller denied")
         self.tg_client_update(cid, f"{'✅' if allow else '🚫'} <b>{new.capitalize()}</b> by {html.escape(by)}")
@@ -825,9 +846,18 @@ class Gateway:
     def transition(self, rid, frm, to, **fields):
         moved = self.store.transition(rid, frm, to, **fields)
         if moved:
+            self.audit("state", rid, to=to, by=fields.get("decided_by"), reason=fields.get("reason"))
             with self.changed:
                 self.changed.notify_all()
         return moved
+
+    def audit(self, event, rid=None, **data):
+        """Append to the hash-chained audit log, signed with the gate key (hive gate verify checks it offline)."""
+        entry = self.store.audit(event, rid, {k: v for k, v in data.items() if v is not None},
+                                 lambda b: self.signer.sign(b, "hive-audit"))
+        if not entry["sig"]:
+            log(f"audit entry {entry['seq']} could not be signed")
+        return entry
 
     def view(self, r):
         """A request row as callers, ghgatectl and the UI see it: display argv and command line."""
@@ -973,8 +1003,7 @@ class Gateway:
             return
         if is_meta:
             return self.handle_meta(conn, argv[1:], cid)
-        with self.admit_lock:
-            row, how = self.submit(argv, hints, files, cid, rec, source, nid, host, client_id)
+        row, how = self.submit(argv, hints, files, cid, rec, source, nid, host, client_id)
         if how == "full":
             return fail(f"{MAX_PENDING_PER_SOURCE} requests from this caller already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
         if how == "conflict":
@@ -1018,6 +1047,7 @@ class Gateway:
                                      "exec_argv": [], "detail": printable(" ".join(argv))[:300]})
             if rid is None:
                 return self.store.by_client_id(cid, client_id), "existing"
+            self.audit("request", rid, status="denied", op=name, caller=cid, reason=why, content_digest=content_digest)
             if why != PAUSED_REASON:
                 self.notify("blocked", f"🚫 <b>Denied · #{rid}</b> · {html.escape(worker)}\n<pre>{html.escape(' '.join(base['argv'])[:500])}</pre>\n"
                                        f"<b>Why</b> {html.escape(why)}", key="blocked:" + cid + name, min_interval=60)
@@ -1029,8 +1059,8 @@ class Gateway:
         if outcome == "approve" and self.pending_from(cid) >= MAX_PENDING_PER_SOURCE:
             return None, "full"
         pre, facts = {}, {}
-        if outcome == "approve" and op.kind == ops.WRITE:
-            pre, facts, err = self.bind(op)
+        if (outcome == "approve" and op.kind == ops.WRITE) or op.name == "git-push":
+            pre, facts, err = self.bind(op, files, base["uid"], cid, rec)
             if err:
                 rid = self.store.insert({**base, "status": "denied", "decision": "denied", "decided_by": "gate", "decided_at": now,
                                          "finished_at": now, "reason": f"the gate could not read the target on GitHub: {err}",
@@ -1049,10 +1079,15 @@ class Gateway:
                 "expires_at": expires, "agent_text": agent_text(op, files)}
         rec_["digest"] = request_digest(rec_)
         stored = [(ref, meta["name"], files[meta["name"]]) for ref, meta in op.files.items()]
-        rid = self.store.insert(rec_, files=stored)
+        with self.admit_lock:
+            if outcome == "approve" and self.pending_from(cid) >= MAX_PENDING_PER_SOURCE:
+                return None, "full"
+            rid = self.store.insert(rec_, files=stored)
         if rid is None:
             ex = self.store.by_client_id(cid, client_id)
             return ex, ("existing" if ex["content_digest"] == base["content_digest"] else "conflict")
+        self.audit("request", rid, status=rec_["status"], op=op.name, repo=op.repo, caller=cid, digest=rec_["digest"],
+                   content_digest=rec_["content_digest"], policy_version=version, reason=why)
         row = self.store.get(rid)
         if outcome == "approve":
             self.ask_approval(row)
@@ -1092,9 +1127,43 @@ class Gateway:
         except ValueError:
             raise LookupError("GitHub answered something that is not JSON") from None
 
-    def bind(self, op):
-        """(preconditions, facts, error) for a write about to wait for approval."""
+    def mirror(self, repo):
+        return gitpush.Mirror(MIRROR_DIR, repo, self.gh_env({}, STATE_DIR))
+
+    def committer(self):
+        sig = self.cfg.get("signing") or {}
+        name, email = sig.get("committer_name"), sig.get("committer_email")
+        if not name or not email:
+            raise LookupError("signing.committer_name and signing.committer_email are not set in /etc/ghgate/config.json")
+        return str(name), str(email)
+
+    def prepare_push(self, op, files, uid, cid, rec):
+        """Unbundle the worker's commits into the mirror and re-sign them with the worker's key."""
+        if rec.get("kind") != "worker":
+            raise LookupError("only enrolled workers have a signing identity on the gate")
+        key = self.signer.worker_key(rec["name"])
+        ref = op.params["--bundle"]
+        data = files[op.files[ref]["name"]]
+        tmp = tempfile.mkdtemp(prefix="ghgate-push-")
         try:
+            path = os.path.join(tmp, "push.bundle")
+            with open(path, "wb") as f:
+                f.write(data)
+            facts = gitpush.prepare(self.mirror(op.repo), path, op.params["--branch"], op.params["--head"], uid, key,
+                                    self.committer(), op.params.get("--tag"), op.params.get("--tag-message") or "")
+        except gitpush.PushError as e:
+            raise LookupError(str(e)) from None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        facts["signed_by"] = signing.pubkey(key)
+        return {"branch_tip": facts["upstream"] or ""}, facts
+
+    def bind(self, op, files=None, uid=None, cid=None, rec=None):
+        """(preconditions, facts, error) for a write about to wait for approval (and for every push)."""
+        try:
+            if op.name == "git-push":
+                pre, facts = self.prepare_push(op, files or {}, uid, cid, rec or {})
+                return pre, facts, None
             if op.target.get("pr"):
                 pr = self.github(f"repos/{op.repo}/pulls/{op.target['pr']}")
                 facts = {"pr": op.target["pr"], "title": str(pr.get("title") or "")[:200], "state": pr.get("state"),
@@ -1112,7 +1181,7 @@ class Gateway:
                          "ahead_by": cmp.get("ahead_by"), "behind_by": cmp.get("behind_by"), "changed_files": len(files),
                          "additions": sum(f.get("additions", 0) for f in files), "deletions": sum(f.get("deletions", 0) for f in files)}
                 return ({"head_sha": facts["head_sha"]} if facts["head_sha"] else {}), facts, None
-        except (LookupError, KeyError, TypeError, IndexError) as e:
+        except (LookupError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError) as e:
             return None, None, str(e) or type(e).__name__
         return {}, {}, None
 
@@ -1120,6 +1189,14 @@ class Gateway:
         """(ok, why): what the approval was bound to on GitHub has not moved since."""
         pre = row.get("preconditions") or {}
         if not pre:
+            return True, ""
+        if row["op"] == "git-push":
+            try:
+                tip = self.mirror(row["repo"]).tip((row.get("facts") or {}).get("branch") or "") or ""
+            except gitpush.PushError as e:
+                return False, f"could not re-read the branch on GitHub: {e}"
+            if tip != pre.get("branch_tip"):
+                return False, f"the branch moved since it was judged ({pre.get('branch_tip')[:12] or 'absent'} -> {tip[:12] or 'absent'})"
             return True, ""
         op = self.operation(row)
         now, _, err = self.bind(op)
@@ -1435,6 +1512,17 @@ class Gateway:
             if repo:
                 subprocess.run(["git", "init", "-q", "-b", branch or "main", tmp], env=git_env, check=True, capture_output=True)
                 subprocess.run(["git", "-C", tmp, "remote", "add", "origin", f"https://github.com/{repo}.git"], env=git_env, check=True, capture_output=True)
+            spec = ops.OPS.get(r["op"])
+            if spec and spec.runner == "gate":
+                code = self.execute_gate(r, run)
+                err = b"".join(d for k, d in run.frames if k == F_ERR).decode("utf-8", "replace")
+                if code == 0:
+                    self._finish(rid, run, "done", 0, start, "")
+                elif r["kind"] == ops.WRITE and UNKNOWN_RE.search(err):
+                    self._finish(rid, run, "unknown", code, start, "GitHub may or may not have applied it (network error)")
+                else:
+                    self._finish(rid, run, "failed", code, start, "")
+                return
             argv = materialize(r["exec_argv"], self.store.files(rid), tmp)
             proc = subprocess.Popen(["gh", *argv], cwd=tmp, env=self.gh_env(hints, tmp), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -1485,24 +1573,94 @@ class Gateway:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
 
+    def execute_gate(self, r, run):
+        """Operations the gate carries out itself; the exit code."""
+        try:
+            m = self.mirror(r["repo"])
+            if r["op"] == "git-ls-remote":
+                for ref, sha in sorted(m.remote_refs().items()):
+                    run.emit(F_OUT, f"{sha}\t{ref}\n".encode())
+                return 0
+            if r["op"] == "git-push":
+                facts = r.get("facts") or {}
+                new_head, out = gitpush.push(m.init(), facts["branch"], r["uid"], (r.get("preconditions") or {}).get("branch_tip") or None,
+                                             facts.get("tag"))
+                run.emit(F_OUT, f"pushed {facts['branch']} -> {new_head} ({facts['commits']} commits signed as {r.get('caller')})\n".encode())
+                run.emit(F_ERR, out.encode())
+                return 0
+        except gitpush.PushError as e:
+            run.emit(F_ERR, f"ghgate: {e}\n".encode())
+            return 1
+        run.emit(F_ERR, b"ghgate: no gate runner for this operation\n")
+        return 70
+
     def _finish(self, rid, run, state, code, start, note):
         fields = {"exit_code": code, "finished_at": time.time(), "output": zpack(run.packed_output()), "output_truncated": int(run.truncated)}
         if note:
             fields["reason"] = note
+        before = self.store.get(rid, blobs=False)
+        receipt = self.make_receipt({**before, **fields, "status": state})
+        if receipt:
+            fields["receipt"] = receipt
         self.transition(rid, "executing", state, **fields)
+        if receipt:
+            self.audit("receipt", rid, sha256=sha256_hex(canonical(receipt["receipt"]).encode()))
         run.finish(code)
         r = self.store.get(rid, blobs=False)
         log(f"#{rid} {r['op']} {r.get('repo') or '-'} {state} exit={code} {time.time() - start:.1f}s {r.get('decision')}")
-        self.on_finished(r)
         if r.get("decision") == "approved" or state == "unknown":
             icon = {"done": "✅", "failed": "⚠️", "unknown": "❓"}[state]
             head = f"{icon} <b>{state.capitalize()} · #{rid}</b> · {html.escape(r['op'])} · exit {code} · {time.time() - start:.1f} s"
             body = output_summary(run.frames, code) + (f"\n{html.escape(note)}" if note else "")
             self.notify("done", f"{head}\n{body}", reply_to=(self.tg_msgs.get(rid) or (None,))[0])
 
-    def on_finished(self, row):
-        """Hook for what follows an execution (receipts)."""
-        return None
+    def make_receipt(self, row):
+        """A write that ran gets a receipt signed with the gate key: who asked, under which policy, what was
+        approved by whom, and what happened. Stored in the same update that finishes the request."""
+        if row["status"] != "done" or row.get("kind") != ops.WRITE:
+            return None
+        rec = self.clients.get(row.get("caller") or "") or {}
+        facts = row.get("facts") or {}
+        result = ({"branch": facts.get("branch"), "upstream": facts.get("upstream"), "new_head": facts.get("new_head"),
+                   "commits": facts.get("map"), "tag": facts.get("tag"), "signed_by": facts.get("signed_by")}
+                  if row["op"] == "git-push" else {"argv": row.get("exec_argv")})
+        receipt = {"v": 1, "request": row["id"], "uid": row.get("uid"), "worker": self.worker_of(row.get("caller") or "", rec),
+                   "caller": row.get("caller"), "op": row["op"], "repo": row.get("repo"), "policy_version": row.get("policy_version"),
+                   "digest": row.get("digest"), "content_digest": row.get("content_digest"), "decision": row.get("decision"),
+                   "approved_by": row.get("decided_by"), "approved_at": row.get("decided_at"), "executed_at": row.get("finished_at"),
+                   "exit_code": row.get("exit_code"), "result": result}
+        try:
+            sig = self.signer.sign(canonical(receipt).encode(), "hive-receipt")
+        except Exception as e:
+            log(f"#{row['id']}: receipt not signed: {e}")
+            sig = ""
+        return {"receipt": receipt, "signature": sig}
+
+    def receipt_valid(self, doc):
+        try:
+            return signing.verify(self.signer.public(), "hive-receipt", canonical(doc["receipt"]).encode(), doc.get("signature") or "")
+        except (OSError, KeyError, TypeError, subprocess.SubprocessError):
+            return False
+
+    def inbox(self):
+        """What needs a look, newest first: waiting and unknown requests, and recent denials and expiries."""
+        recent = time.time() - 3 * 86400
+        rows = self.rows(200, ("queued", "unknown")) + [r for r in self.rows(200, ("denied", "expired")) if r["created_at"] > recent]
+        return sorted(rows, key=lambda r: -r["id"])
+
+    def receipts_for(self, caller, shas):
+        """Receipts of pushes by `caller` whose commits (as the worker had them, or as pushed) include any of `shas`."""
+        want = set(shas)
+        found = []
+        for r in self.store.rows(1000, "done", caller):
+            if r["op"] != "git-push" or not r.get("receipt"):
+                continue
+            pairs = (r["receipt"]["receipt"]["result"] or {}).get("commits") or []
+            hits = [p for p in pairs if p[0] in want or p[1] in want]
+            if hits:
+                found.append({"request": r["id"], "approved_by": r.get("decided_by"), "branch": r["receipt"]["receipt"]["result"].get("branch"),
+                              "commits": hits})
+        return found
 
     # -- agent notifications (alertme / promptme on workers) --
     def notify_text(self, cid, rec, msg, prompt):
@@ -1855,6 +2013,8 @@ class Gateway:
             v = self.view(r)
             v["output_text"] = "[evicted to keep the database under its size cap]" if r.get("evicted") else out.decode("utf-8", "replace")
             v["inputs"] = [{"ref": ref, "name": name, "size": len(data)} for ref, (name, data) in self.store.files(r["id"]).items()]
+            if v.get("receipt"):
+                v["receipt_valid"] = self.receipt_valid(v["receipt"])
             return {"request": v}
         if op == "approve":
             ok, why = self.approve(int(cmd["id"]), cmd.get("by", by), cmd.get("from_ip"), cmd.get("digest"))
@@ -1876,6 +2036,22 @@ class Gateway:
             return {"ok": ok, "msg": why, "suspended": self.suspended_addresses()}
         if op == "suspended":
             return {"suspended": self.suspended_addresses()}
+        if op == "receipt":
+            r = self.store.get(int(cmd["id"]), blobs=False)
+            if not r or not r.get("receipt"):
+                return {"error": "no receipt for that request (only writes that ran have one)"}
+            return {**r["receipt"], "gate_key": self.signer.public()}
+        if op == "receipts_for":
+            return {"receipts": self.receipts_for(self.resolve_caller(str(cmd.get("worker") or "")),
+                                                  [str(x) for x in cmd.get("shas") or []][:2000])}
+        if op == "audit":
+            return {"entries": self.store.audit_entries(int(cmd.get("after") or 0), int(cmd.get("limit") or 0) or None),
+                    "gate_key": self.signer.public()}
+        if op == "gate_key":
+            return {"gate_key": self.signer.public()}
+        if op == "signing_key":
+            path = self.signer.worker_key(str(cmd.get("name") or ""), create=False)
+            return {"key": signing.pubkey(path)} if path else {"error": "no signing key for that worker (enroll it)"}
         if op == "pause":
             self.set_paused(True, cmd.get("by", by), cmd.get("reason", ""))
             self.notify("pause", f"⏸ <b>Gateway paused</b>\n<b>By</b> {html.escape(cmd.get('by', by))}"
@@ -1891,7 +2067,7 @@ class Gateway:
             return {"policy": self.policy()}
         if op == "set_policy":
             try:
-                pol = self.save_policy(cmd["policy"])
+                pol = self.save_policy(cmd["policy"], cmd.get("by", by))
             except (ValueError, TypeError, AttributeError) as e:
                 return {"error": str(e)}
             log(f"policy updated by {cmd.get('by', by)}")
@@ -1905,7 +2081,7 @@ class Gateway:
                 repos[cmd["repo"]] = {"reads": cmd.get("reads", "auto"), "writes": cmd.get("writes", "approve")}
             pol["repos"] = repos
             try:
-                pol = self.save_policy(pol)
+                pol = self.save_policy(pol, cmd.get("by", by))
             except ValueError as e:
                 return {"error": str(e)}
             return {"ok": True, "policy": pol}
@@ -2162,7 +2338,7 @@ class UIHandler(BaseHTTPRequestHandler):
                 r["self"] = me in nodes or self.gw.node_of(r.get("source") or "") == me
             return self._json(200, {
                 "auth": "ok", "me": self.client_ip(), "paused": self.gw.paused, "paused_info": info,
-                "account": self.gw.account, "pending": pending,
+                "account": self.gw.account, "pending": pending, "inbox": self.gw.inbox(),
                 "recent": self.gw.rows(20), "policy": self.gw.policy(),
                 "allow_self_approval": bool(cfg.get("allow_self_approval")),
                 "clients": self.gw.clients_view(), "db_bytes": self.gw.db_size(),
@@ -2271,9 +2447,17 @@ class UIHandler(BaseHTTPRequestHandler):
             return self._json(200, self.gw.admin({"op": "cancel", "id": rid, "by": by}))
         if path == "/api/client":
             action = body.get("action")
+            node = str(body.get("node", ""))[:200]
+            if action in ("suspend", "resume"):
+                return self._json(200, self.gw.admin({"op": "suspend" if action == "suspend" else "unsuspend", "name": node, "by": by}))
             if action not in ("allow", "deny", "forget"):
                 return self._json(400, {"error": "bad action"})
-            return self._json(200, self.gw.admin({"op": f"{action}_client", "node": str(body.get("node", ""))[:200], "by": by}))
+            return self._json(200, self.gw.admin({"op": f"{action}_client", "node": node, "by": by}))
+        if path == "/api/reconcile":
+            return self._json(200, self.gw.admin({"op": "reconcile", "id": rid, "by": by, "outcome": str(body.get("outcome") or ""),
+                                                  "note": str(body.get("note") or "")[:300]}))
+        if path == "/api/retry":
+            return self._json(200, self.gw.admin({"op": "retry", "id": rid, "by": by}))
         if path == "/api/pause":
             op = "pause" if body.get("paused") else "resume"
             return self._json(200, self.gw.admin({"op": op, "by": by, "reason": str(body.get("reason", ""))[:200]}))

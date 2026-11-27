@@ -138,6 +138,11 @@ def test_stdin_is_a_file_named_dash():
     assert op.params["--body-file"].startswith("file:")
 
 
+def test_search_qualifiers_are_read_whatever_their_case():
+    assert parse(["search", "code", "REPO:Secret/repo token"]).repos == ["Secret/repo"]
+    assert parse(["search", "issues", "Org:secret bug"]).repos == []
+
+
 def test_search_scopes():
     assert parse(["search", "issues", "bug", "--repo", "a/b", "--repo", "c/d"]).repos == ["a/b", "c/d"]
     assert parse(["search", "issues", "bug", "--owner", "a"]).repos == []

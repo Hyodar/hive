@@ -298,3 +298,12 @@ td.none { text-align: center; color: var(--muted); padding: 24px; font: 12px var
   .pager span { flex: 1; text-align: center; }
   .pager i { display: none; }
 }
+
+/* inbox grouped by worker */
+.group { border: 1px solid var(--line); padding: .6rem; margin-bottom: .8rem; }
+.group-h { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: .5rem; }
+.group-h .end { margin-left: auto; }
+.closed-list { display: grid; gap: .25rem; font-size: .9em; }
+.closed { display: flex; flex-wrap: wrap; gap: .4rem; align-items: baseline; }
+details.agent summary { cursor: pointer; opacity: .8; }
+.pane-l .ok { color: var(--ok); } .pane-l .bad { color: var(--bad); }

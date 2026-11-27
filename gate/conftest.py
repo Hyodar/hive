@@ -9,3 +9,4 @@ from gatekit import gw, no_processes  # noqa: E402,F401
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "local_gh: runs the installed gh's local --help output, never a request")
+    config.addinivalue_line("markers", "local_tools: runs git and ssh-keygen on local temporary files")

@@ -113,7 +113,7 @@ load_config
 BUNDLE_BASENAME=$(basename "$BUNDLE")
 REPO_NAME="${BUNDLE_BASENAME%%.*}"
 # Strip the transfer timestamp suffix if present (repo-transfer-TIMESTAMP pattern)
-REPO_NAME=$(echo "$REPO_NAME" | sed 's/-[0-9]*$//')
+[[ "$REPO_NAME" =~ ^(.*)-[0-9]*$ ]] && REPO_NAME="${BASH_REMATCH[1]}"
 
 # Expand ~ in TARGET_PATH, use config base_path as default
 if [ -z "$TARGET_PATH" ]; then

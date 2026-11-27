@@ -11,6 +11,9 @@ Every `gh` call on a hive worker goes through `/usr/local/bin/gh`, which ships t
 - `/etc/ssh/sshd_config.d/10-ghgate.conf`: hardened sshd (key only, ed25519 host key, modern algorithms, root and ghclient from the tailnet only, ghclient forced command with `ExposeAuthInfo`)
 - `/var/lib/ghgate/policy.json`: the policy ([docs/policy.md](../docs/policy.md)); edit via `ghgatectl policy edit`
 - `/var/lib/ghgate/gh/hosts.yml`: the GitHub token (user ghgate, 0600)
+- `/var/lib/ghgate/keys/gate_ed25519`: the gate's signing key (receipts, audit log); `keys/workers/<name>_ed25519`: each worker's commit-signing key, made at enrollment, never leaves the gate
+- `/var/lib/ghgate/git/<owner>/<repo>.git`: bare mirrors where pushes are unbundled and re-signed
+- `/var/lib/hive-logs/<worker>/`: session recordings shipped by `hive worker logs` (root only)
 - `/var/lib/ghgate/ghgate.db`: the request store (every request, its state, digests, inputs and stored output), callers and settings
 - `/etc/nftables.conf` (from `etc/nftables.conf`): inbound only from tailscale0 (22, 8484) plus tailscale UDP; user ghgate may reach only tcp/443 and DNS, user ghclient has no network
 - `/etc/sysctl.d/90-ghgate.conf`, `/etc/systemd/journald.conf.d/ghgate.conf`, `/etc/gai.conf`: kernel hardening, persistent journal (1 year), prefer IPv4
@@ -37,6 +40,11 @@ Every `gh` call on a hive worker goes through `/usr/local/bin/gh`, which ships t
 - `ghgatectl suspend <worker>` (or `hive worker suspend`) fails the caller's calls, cancels its waiting requests and loads its tailnet addresses into the `hive_suspended4/6` drop sets of the gate firewall; the daemon writes them to `suspended.json` and `ghgate-suspend.path` runs `ghgatectl nft-sync` as root, so a suspension from the UI reaches nftables too. `resume` undoes it
 - `gh ghgate wait <id>` attaches or replays, `gh ghgate list|status|show|cancel` work on the caller's own requests
 - limits per caller: 10 pending approvals, 240 requests per 10 minutes, 8 calls held while it waits to be allowed, 20 notifications per 10 minutes and 2 open `promptme` questions
+
+## Pushes, receipts and the audit log
+- `gh ghgate push [--branch B] [--tag T]` on a worker asks the gate for the upstream refs (`git-ls-remote`, a read the policy judges), bundles only the commits GitHub lacks and sends a `git-push` request with the bundle. The gate fetches every upstream branch into its mirror, unbundles, refuses anything that is not a fast-forward, and rewrites each new commit with the same tree, author, date and message, the configured committer (`signing` in config.json) and an SSH signature by the worker's key; GitHub shows "Verified" once that key is added to the account as a signing key (`hive gate signing-key <worker>`) and the committer email is one of its verified addresses. The approval message shows the commit count, diff stat and new head computed by the gate, and the push goes out with `--force-with-lease` on the tip the approval saw
+- every write that runs gets a receipt (worker, caller, operation, repository, policy version, request digest, approver, times, result; for pushes the old-to-new commit map) signed with the gate key, stored with the request and exported by `hive gate receipt <id>`
+- every request, state change, caller decision, policy change and pause goes into an append-only audit table: each entry's hash covers the previous one and is signed with the gate key. `hive gate verify` exports it and checks the chain and every signature on the manager against the key `hive gate use` pinned (`gate/hive_verify.py`)
 
 ## Security model
 The audits below were of the free-form classifier that typed operations replaced; their regression cases live on in `test_ops.py` and `test_daemon.py`.

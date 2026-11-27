@@ -17,6 +17,8 @@ CONFIG = "/etc/ghgate/config.json"
 AUTHORIZED_KEYS = os.environ.get("GHGATE_AUTHORIZED_KEYS", "/etc/ssh/ghgate_authorized_keys")
 RELAY = "/usr/local/lib/ghgate/ghgate_client.py"
 SUSPENDED_FILE = "/var/lib/ghgate/suspended.json"
+LOGS_DIR = os.environ.get("HIVE_LOGS_DIR", "/var/lib/hive-logs")
+MAX_LOG_BUNDLE = 2 * 1024 * 1024 * 1024
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$")
@@ -46,6 +48,13 @@ USAGE = """usage: ghgatectl <command>
   suspend <worker> | resume <worker>   contain a worker: calls fail, pending requests cancelled, its tailnet
                                  addresses dropped by the gate's firewall; resume undoes it
   nft-sync [--from-file]         load the suspended workers' addresses into nftables (root; the path unit runs it)
+  receipt <id>                   the signed receipt of a write that ran (JSON: receipt, signature, gate_key)
+  receipts-for <worker> <sha>... receipts of pushes that carried any of these commits (JSON)
+  audit-export [after-seq]       the hash-chained audit log as JSON lines, header first (hive gate verify)
+  gate-key                       the gate's public signing key (receipts, audit log)
+  signing-key <worker>           the worker's commit-signing public key, to add to GitHub as a signing key
+  logs-store <worker>            store a session-log archive from stdin (hive worker logs)
+  logs-list <worker>             stored session-log archives
   reload                         re-read /etc/ghgate/config.json"""
 
 
@@ -174,6 +183,50 @@ def main(argv):
             dropped = nft_sync(r["suspended"])
             print("firewall drops: " + (", ".join(dropped) or "none"))
         return 0 if r["ok"] else 1
+    elif cmd == "receipt" and len(args) == 1:
+        print(json.dumps(call("receipt", id=int(args[0])), indent=2, sort_keys=True))
+    elif cmd == "receipts-for" and len(args) >= 2:
+        print(json.dumps(call("receipts_for", worker=args[0], shas=args[1:])["receipts"]))
+    elif cmd == "audit-export":
+        after = int(args[0]) if args else 0
+        first = call("audit", after=after, limit=1)
+        print(json.dumps({"type": "hive-audit", "v": 1, "gate_key": first["gate_key"], "after": after}, sort_keys=True))
+        while True:
+            entries = call("audit", after=after, limit=1000)["entries"]
+            if not entries:
+                break
+            for e in entries:
+                print(json.dumps(e, sort_keys=True, ensure_ascii=False))
+            after = entries[-1]["seq"]
+    elif cmd == "gate-key":
+        print(call("gate_key")["gate_key"])
+    elif cmd == "signing-key" and len(args) == 1:
+        print(call("signing_key", name=args[0])["key"])
+    elif cmd == "logs-store" and len(args) == 1 and WORKER_RE.match(args[0]):
+        d = os.path.join(LOGS_DIR, args[0])
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        path = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".tar.gz")
+        size = 0
+        with open(path + ".part", "wb") as f:
+            while True:
+                chunk = sys.stdin.buffer.read(1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_LOG_BUNDLE:
+                    os.unlink(path + ".part")
+                    sys.exit("session logs larger than 2 GiB; ship fewer sessions at a time")
+                f.write(chunk)
+        if size == 0:
+            os.unlink(path + ".part")
+            print("nothing to store")
+            return 0
+        os.replace(path + ".part", path)
+        print(f"stored {size} bytes as {path}")
+    elif cmd == "logs-list" and len(args) == 1 and WORKER_RE.match(args[0]):
+        d = os.path.join(LOGS_DIR, args[0])
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            print(f"{name}  {os.path.getsize(os.path.join(d, name))} B")
     elif cmd == "nft-sync":
         if args[:1] == ["--from-file"]:
             try:

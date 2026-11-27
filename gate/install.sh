@@ -12,7 +12,10 @@ passwd -l ghclient >/dev/null
 usermod -a -G ghclient ghgate
 
 install -d -m 755 /usr/local/lib/ghgate
-install -m 644 ops.py policy.py store.py ghgated.py ui.html calls.html ui.css ui.js /usr/local/lib/ghgate/
+install -m 644 ops.py policy.py store.py signing.py gitpush.py ghgated.py ui.html calls.html ui.css ui.js /usr/local/lib/ghgate/
+install -m 755 hive_verify.py check_gh_flags.py /usr/local/lib/ghgate/
+# session recordings shipped by hive worker logs: root only, outside what the daemon can read
+install -d -m 700 -o root -g root /var/lib/hive-logs
 install -m 755 ghgate_client.py ghgate_shell /usr/local/lib/ghgate/
 install -m 755 ghgatectl /usr/local/bin/ghgatectl
 # the relay account: root-owned empty home, login shell that only runs the relay

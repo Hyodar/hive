@@ -12,6 +12,7 @@
 #   main@dev          → local=main,  repo=<basename>, remote=dev
 #   main:myapp-v2@dev → local=main,  repo=myapp-v2,   remote=dev
 
+# shellcheck disable=SC2034  # PARSED_*, RESOLVED_REPO_NAME and the colours are read by the scripts sourcing this file
 HIVE_DIR="${HIVE_DIR:-$HOME/.hive}"
 WORKERS_FILE="$HIVE_DIR/workers.json"
 
@@ -172,7 +173,7 @@ resolve_worker_repo_for_send() {
         echo "Enter a unique name for this repo on '${WORKER}' (or Ctrl+C to cancel):" >&2
 
         while true; do
-            read -p "> " NEW_NAME </dev/tty
+            read -r -p "> " NEW_NAME </dev/tty
             if [ -z "$NEW_NAME" ]; then
                 echo "Name cannot be empty." >&2
                 continue
@@ -293,12 +294,10 @@ repo_ls_cmd() {
         echo ""
     else
         # Show all workers
-        local HAS_REPOS=false
         jq -r '.workers | to_entries[] | .key' "$WORKERS_FILE" | while read -r w; do
             local COUNT
             COUNT=$(jq --arg w "$w" '.workers[$w].repos // {} | length' "$WORKERS_FILE")
             if [ "$COUNT" -gt 0 ]; then
-                HAS_REPOS=true
                 echo -e "${CYAN}$w${NC} ($COUNT repos):"
                 jq -r --arg w "$w" \
                     '.workers[$w].repos // {} | to_entries[] | "\(.key)\t\(.value)"' "$WORKERS_FILE" \

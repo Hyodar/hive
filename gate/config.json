@@ -10,5 +10,9 @@
     "actions": true,
     "approver_ids": [],
     "mute": []
+  },
+  "signing": {
+    "committer_name": "",
+    "committer_email": ""
   }
 }

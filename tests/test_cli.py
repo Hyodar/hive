@@ -21,7 +21,8 @@ def remote(call):
 def test_gate_use_pins_the_host_key_from_the_admin_session(cli):
     use_gate(cli)
     gate = cli.config()["gate"]
-    assert gate == {"host": "100.64.0.10", "admin": "root@100.64.0.10", "host_key": HOST_KEY}
+    assert gate == {"host": "100.64.0.10", "admin": "root@100.64.0.10", "host_key": HOST_KEY,
+                    "signing_key": "ssh-ed25519 AAAAgatesigningkey"}
     assert cli.calls()[0]["argv"] == ["-o", "BatchMode=yes", "root@100.64.0.10", "cat", "/etc/ssh/ssh_host_ed25519_key.pub"]
 
 
@@ -29,7 +30,7 @@ def test_gate_commands_quote_arguments_for_the_remote_shell(cli):
     use_gate(cli)
     cli.run("gate", "allow", "alpha")
     cli.run("gate", "reject", "12", "looks wrong; $(rm -rf /)")
-    calls = cli.calls()[1:]
+    calls = cli.calls()[2:]
     assert remote(calls[0]) == ["ghgatectl", "allow-client", "alpha"]
     assert remote(calls[1]) == ["ghgatectl", "deny", "12", "looks wrong; $(rm -rf /)"]
     assert all(c["argv"][-2] == "root@100.64.0.10" for c in calls)
@@ -44,7 +45,7 @@ def test_worker_enroll_pins_the_gate_and_registers_the_key(cli):
     use_gate(cli)
     cli.add_worker("alpha")
     cli.run("worker", "enroll", "alpha")
-    worker_call, gate_call = cli.calls()[1:]
+    worker_call, gate_call = cli.calls()[2:]
     assert worker_call["argv"][-2] == "worker@alpha"
     assert remote(worker_call) == ["sudo", "bash", "-s", "--", "100.64.0.10", HOST_KEY]
     assert "Host hive-gate" in worker_call["stdin"] and 'printf' in worker_call["stdin"]
@@ -116,7 +117,7 @@ def test_worker_suspend_contains_on_the_gate_first_then_the_worker(cli):
     use_gate(cli)
     cli.add_worker("alpha")
     cli.run("worker", "suspend", "alpha")
-    gate_call, worker_call = cli.calls()[1:]
+    gate_call, worker_call = cli.calls()[2:]
     assert remote(gate_call) == ["ghgatectl", "suspend", "alpha"]
     assert worker_call["argv"][-2:] == ["worker@alpha", "sudo hive-egress suspend"]
     assert json.loads((cli.hive_dir / "workers.json").read_text())["workers"]["alpha"]["state"] == "suspended"
@@ -184,3 +185,108 @@ def test_egress_ruleset_lists_the_allowlist(tmp_path):
     if shutil.which("nft"):
         chk = subprocess.run(["nft", "-c", "-f", "-"], input=r.stdout, capture_output=True, text=True)
         assert "syntax error" not in chk.stderr, chk.stderr
+
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@x",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def sh_git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], env={**os.environ, **GIT_ENV}, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def commit(cwd, name):
+    (cwd / name).write_text(name)
+    sh_git(cwd, "add", name)
+    sh_git(cwd, "commit", "-q", "-m", f"add {name}")
+    return sh_git(cwd, "rev-parse", "HEAD")
+
+
+def test_repo_fetch_quarantines_and_accept_integrates(cli):
+    home = cli.tmp / "workerhome"
+    home.mkdir()
+    cli.env.update({**GIT_ENV, "FAKE_SSH_LOCAL": "1", "FAKE_REMOTE_HOME": str(home)})
+    proj = cli.tmp / "proj"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True)
+    a = commit(proj, "a")
+    cli.add_worker("alpha")
+
+    def hive(*args, check=True):
+        r = subprocess.run([os.path.join(ROOT, "hive"), *args], env=cli.env, cwd=proj, capture_output=True, text=True, timeout=60)
+        if check:
+            assert r.returncode == 0, r.stdout + r.stderr
+        return r
+    hive("repo", "send", "alpha", "main")
+    sent = json.loads((cli.hive_dir / "workers.json").read_text())["workers"]["alpha"]["sent"]
+    assert sent == {"proj": {"main": a}}
+    b = commit(home / "proj", "b")
+    out = hive("repo", "fetch", "alpha", "main").stdout
+    assert sh_git(proj, "rev-parse", "refs/hive/incoming/alpha/main") == b
+    assert sh_git(proj, "rev-parse", "main") == a, "fetch never moves a local branch"
+    assert "builds on what you last sent" in out and "add b" in out and "hive repo accept alpha main" in out
+    assert "Fast-forwarded main" in hive("repo", "accept", "alpha", "main").stdout
+    assert sh_git(proj, "rev-parse", "main") == b and (proj / "b").exists()
+    # diverged: the local branch moved too, so accept makes a side branch
+    commit(proj, "c")
+    d = commit(home / "proj", "d")
+    hive("repo", "fetch", "alpha", "main")
+    out = hive("repo", "accept", "alpha", "main").stdout
+    assert "created hive/alpha/main" in out
+    assert sh_git(proj, "rev-parse", "hive/alpha/main") == d and sh_git(proj, "log", "-1", "--format=%s", "main") == "add c"
+    assert "nothing new" in hive("repo", "fetch", "alpha", "main").stdout
+
+
+def test_repo_fetch_refuses_oversized_bundles(cli):
+    home = cli.tmp / "workerhome"
+    home.mkdir()
+    cli.env.update({**GIT_ENV, "FAKE_SSH_LOCAL": "1", "FAKE_REMOTE_HOME": str(home)})
+    proj = cli.tmp / "proj"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True)
+    commit(proj, "a")
+    cli.add_worker("alpha")
+    r = subprocess.run([os.path.join(ROOT, "hive"), "repo", "send", "alpha", "main"], env=cli.env, cwd=proj, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    big = home / "proj" / "big.bin"
+    big.write_bytes(os.urandom(2 * 1024 * 1024))
+    sh_git(home / "proj", "add", "big.bin")
+    sh_git(home / "proj", "commit", "-q", "-m", "big")
+    r = subprocess.run([os.path.join(ROOT, "hive"), "repo", "fetch", "alpha", "main", "--max-size", "1"], env=cli.env, cwd=proj,
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "over --max-size" in r.stderr
+    assert subprocess.run(["git", "-C", str(proj), "rev-parse", "-q", "--verify", "refs/hive/incoming/alpha/main"],
+                          capture_output=True).returncode != 0
+
+
+def test_gh_ghgate_push_bundles_only_what_github_lacks(cli):
+    repo = cli.tmp / "w"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    a = commit(repo, "a")
+    b = commit(repo, "b")
+    cli.env.update(GIT_ENV)
+    cli.env["FAKE_LS_REMOTE"] = f"{a}\trefs/heads/main\n{'f' * 40}\trefs/heads/unknown-here\n"
+    r = subprocess.run([os.path.join(ROOT, "gate/gh-wrapper.sh"), "ghgate", "push"], env=cli.env, cwd=repo,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    ls, push = cli.calls()
+    assert decode(ls)["argv"] == ["git-ls-remote"]
+    msg = decode(push)
+    assert msg["argv"][:5] == ["git-push", "--branch", "main", "--head", b] and msg["argv"][5] == "--bundle"
+    data = base64.b64decode(json.loads(push["stdin"])["files"][msg["argv"][6]])
+    bundle = cli.tmp / "got.bundle"
+    bundle.write_bytes(data)
+    heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True, check=True).stdout
+    assert heads.split() == [b, "refs/heads/main"]
+    assert f"-{a}" in bundle.read_bytes().decode(errors="replace"), "the commit GitHub has is a prerequisite, not content"
+    assert not os.path.exists(msg["argv"][6]), "the temporary bundle is removed"
+
+
+def test_gh_ghgate_push_with_nothing_new(cli):
+    repo = cli.tmp / "w"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    a = commit(repo, "a")
+    cli.env.update(GIT_ENV)
+    cli.env["FAKE_LS_REMOTE"] = f"{a}\trefs/heads/main\n"
+    r = subprocess.run([os.path.join(ROOT, "gate/gh-wrapper.sh"), "ghgate", "push"], env=cli.env, cwd=repo,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "nothing to push" in r.stderr and len(cli.calls()) == 1

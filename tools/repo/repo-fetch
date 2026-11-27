@@ -1,273 +1,165 @@
 #!/bin/bash
-# repo-fetch - Fetch a git branch from a remote machine using git bundles over SSH
+# repo-fetch: bring a branch back from a worker into quarantine.
+#
+# The branch lands in refs/hive/incoming/<worker>/<branch> and nowhere else: no local branch, index
+# or worktree changes, no hooks, no submodules, objects checked on the way in. repo-fetch then shows
+# the commits and diff stat against what was last sent to the worker, and which commits the gate has
+# push receipts for. `hive repo accept` integrates it.
 #
 # Usage: repo-fetch [options] <host> [refspec]
 #   Refspec: <local_branch>[:<repo_name>][@<remote_branch>]
-#   -p, --path <path>   Remote repo path (overrides remote config)
-#   -f, --full           Force full bundle (skip incremental)
-#   -h, --help           Show help
-#
-# Config: ~/.repo-transfer/config on the REMOTE machine controls the default base_path.
-
+#   -p, --path <path>      Remote repo path (overrides remote config)
+#   --max-size <MiB>       refuse bundles larger than this (default 512)
 set -euo pipefail
 
-# Source registry functions
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tools/hive/lib.sh
+source "$SCRIPT_DIR/../hive/lib.sh"
+# shellcheck source=tools/repo/repo-registry.sh
 source "$SCRIPT_DIR/repo-registry.sh"
-
-# SSH identity (exported by hive main for per-worker quick-ssh)
-HIVE_SSH_ID="${HIVE_SSH_ID:-}"
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+read -r -a SSH_ID <<<"${HIVE_SSH_ID:-}"
 
 usage() {
-    cat <<EOF
-Usage: repo-fetch [options] <host> [refspec]
-
-Fetch a git branch from a remote machine via git bundle over SSH.
-The remote creates a bundle and sends it back for local application.
-
-The remote machine's ~/.repo-transfer/config controls where repos
-live (base_path setting, defaults to ~).
-
-Refspec format: <local_branch>[:<repo_name>][@<remote_branch>]
-  main              Fetch remote 'main' from repo (dir name) into local 'main'
-  main:myapp-v2     Fetch remote 'main' from 'myapp-v2' into local 'main'
-  main@dev          Fetch remote 'dev' from repo (dir name) into local 'main'
-  main:myapp-v2@dev Fetch remote 'dev' from 'myapp-v2' into local 'main'
-
-Arguments:
-  host      Remote hostname (Tailscale name, IP, or user@host)
-  refspec   What to fetch (default: current branch, same repo name + branch)
-
-Options:
-  -p, --path <path>   Remote repo path (overrides remote config)
-  -f, --full           Force full bundle (no incremental optimization)
-  -h, --help           Show this help message
-
-Examples:
-  repo-fetch agent-vm
-  repo-fetch agent-vm main
-  repo-fetch agent-vm main:myapp-v2
-  repo-fetch agent-vm main:myapp-v2@dev
-  repo-fetch agent-vm main -p ~/projects/myapp
-  repo-fetch user@10.0.0.5 dev --full
-EOF
+    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
-FULL=false
-REMOTE_PATH=""
-HOST=""
-REFSPEC=""
-
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -p|--path) REMOTE_PATH="$2"; shift 2 ;;
-        -f|--full) FULL=true; shift ;;
+REMOTE_PATH="" HOST="" REFSPEC="" MAX_MB=512
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p|--path) REMOTE_PATH="${2:?}"; shift 2 ;;
+        --max-size) MAX_MB="${2:?}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        -*)
-            echo -e "${RED}Unknown option: $1${NC}"
-            usage; exit 1 ;;
+        -*) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
         *)
             if [ -z "$HOST" ]; then HOST="$1"
             elif [ -z "$REFSPEC" ]; then REFSPEC="$1"
-            else echo -e "${RED}Too many arguments${NC}"; usage; exit 1
+            else echo -e "${RED}Too many arguments${NC}" >&2; exit 1
             fi
             shift ;;
     esac
 done
+[ -n "$HOST" ] || { usage; exit 1; }
+[[ "$MAX_MB" =~ ^[0-9]+$ ]] || { echo "--max-size takes MiB" >&2; exit 1; }
 
-if [ -z "$HOST" ]; then
-    echo -e "${RED}Error: host is required${NC}"
-    usage
-    exit 1
-fi
-
-# Verify we're in a git repo
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
-    echo -e "${RED}Error: not in a git repository${NC}"
-    exit 1
-}
-
-DEFAULT_REPO_NAME=$(basename "$REPO_ROOT")
-
-# Parse refspec
-parse_refspec "$REFSPEC" "$DEFAULT_REPO_NAME"
-
-# Default local branch to current branch
-LOCAL_BRANCH="${PARSED_LOCAL_BRANCH}"
-if [ -z "$LOCAL_BRANCH" ]; then
-    LOCAL_BRANCH=$(git branch --show-current 2>/dev/null) || {
-        echo -e "${RED}Error: not on a branch (detached HEAD) and no branch specified${NC}"
-        exit 1
-    }
-    if [ -z "$LOCAL_BRANCH" ]; then
-        echo -e "${RED}Error: not on a branch (detached HEAD) and no branch specified${NC}"
-        exit 1
-    fi
-fi
-
-REPO_NAME="$PARSED_REPO_NAME"
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || { echo -e "${RED}Error: not in a git repository${NC}" >&2; exit 1; }
+parse_refspec "$REFSPEC" "$(basename "$REPO_ROOT")"
+LOCAL_BRANCH="${PARSED_LOCAL_BRANCH:-$(git branch --show-current)}"
+[ -n "$LOCAL_BRANCH" ] || { echo -e "${RED}Error: detached HEAD and no branch given${NC}" >&2; exit 1; }
 REMOTE_BRANCH="${PARSED_REMOTE_BRANCH:-$LOCAL_BRANCH}"
-
-# If worker name available, resolve repo name from registry (use existing mapping)
-if [ -n "${HIVE_WORKER_NAME:-}" ]; then
-    ensure_workers_file 2>/dev/null && {
-        # If no explicit repo name, check if this path is already registered under a name
-        if [ "$PARSED_REPO_EXPLICIT" = false ]; then
-            EXISTING_NAME=$(lookup_worker_repo_by_path "$HIVE_WORKER_NAME" "$REPO_ROOT")
-            if [ -n "$EXISTING_NAME" ]; then
-                REPO_NAME="$EXISTING_NAME"
-            fi
-        fi
-    }
+REPO_NAME="$PARSED_REPO_NAME"
+WORKER="${HIVE_WORKER_NAME:-${HOST#*@}}"
+WORKER="${WORKER//[^A-Za-z0-9._-]/_}"
+if [ -n "${HIVE_WORKER_NAME:-}" ] && [ "$PARSED_REPO_EXPLICIT" = false ] && ensure_workers_file 2>/dev/null; then
+    EXISTING=$(lookup_worker_repo_by_path "$HIVE_WORKER_NAME" "$REPO_ROOT")
+    REPO_NAME="${EXISTING:-$REPO_NAME}"
 fi
+git check-ref-format "refs/heads/$REMOTE_BRANCH" || { echo "bad branch name $REMOTE_BRANCH" >&2; exit 1; }
+INCOMING="refs/hive/incoming/$WORKER/$REMOTE_BRANCH"
 
-echo -e "${BLUE}Fetching${NC} ${REPO_NAME}@${REMOTE_BRANCH} → ${LOCAL_BRANCH}${HIVE_WORKER_NAME:+ from ${HIVE_WORKER_NAME}}"
-
-# Resolve remote path: use -p if given, otherwise read remote config
 if [ -z "$REMOTE_PATH" ]; then
-    REMOTE_BASE=$(ssh $HIVE_SSH_ID "$HOST" bash -c "'
-        BP=\$HOME
-        CFG=\$HOME/.repo-transfer/config
-        if [ -f \"\$CFG\" ]; then
-            while IFS=\"=\" read -r k v; do
-                case \"\$k\" in base_path) v=\$(echo \"\$v\" | xargs); BP=\"\${v/#\\~/\$HOME}\" ;; esac
-            done < \"\$CFG\"
-        fi
-        echo \"\$BP\"
-    '") || {
-        echo -e "${YELLOW}Warning: could not read remote config, assuming ~${NC}"
-        REMOTE_BASE="~"
-    }
+    # shellcheck disable=SC2016
+    REMOTE_BASE=$(ssh "${SSH_ID[@]}" "$HOST" 'bp=$HOME; cfg=$HOME/.repo-transfer/config
+        if [ -f "$cfg" ]; then while IFS="=" read -r k v; do case "$k" in base_path) v=$(echo "$v" | xargs); bp="${v/#\~/$HOME}" ;; esac; done < "$cfg"; fi
+        echo "$bp"') || REMOTE_BASE="~"
     REMOTE_PATH="$REMOTE_BASE/$REPO_NAME"
 fi
 
-# Determine local basis for incremental fetch
-LOCAL_TIP=""
-if [ "$FULL" = false ] && git rev-parse --verify "$LOCAL_BRANCH" >/dev/null 2>&1; then
-    LOCAL_TIP=$(git rev-parse "$LOCAL_BRANCH")
+# commits the worker may already have, so the bundle carries only what is new
+SENT=""
+if [ -n "${HIVE_WORKER_NAME:-}" ] && ensure_workers_file 2>/dev/null; then
+    SENT=$(jq -r --arg w "$HIVE_WORKER_NAME" --arg r "$REPO_NAME" --arg b "$REMOTE_BRANCH" '.workers[$w].sent[$r][$b] // empty' "$WORKERS_FILE")
 fi
+BASES=()
+for ref in "$SENT" "refs/heads/$LOCAL_BRANCH" "$INCOMING"; do
+    [ -n "$ref" ] && sha=$(git rev-parse -q --verify "$ref^{commit}" 2>/dev/null) && BASES+=("$sha")
+done
 
-# Ask remote to create the bundle
-REMOTE_BUNDLE="/tmp/${REPO_NAME}-fetch-$(date +%s).bundle"
-
-echo -e "${BLUE}Creating bundle on $HOST...${NC}"
-
-if [ -n "$LOCAL_TIP" ]; then
-    # Try incremental first, fall back to full
-    BUNDLE_CREATED=$(ssh $HIVE_SSH_ID "$HOST" bash -s <<REMOTEOF
-        set -e
-        cd "$REMOTE_PATH" 2>/dev/null || { echo "REPO_NOT_FOUND"; exit 0; }
-        git rev-parse --verify "$REMOTE_BRANCH" >/dev/null 2>&1 || { echo "BRANCH_NOT_FOUND"; exit 0; }
-
-        REMOTE_TIP=\$(git rev-parse "$REMOTE_BRANCH")
-        if [ "\$REMOTE_TIP" = "$LOCAL_TIP" ]; then
-            echo "UP_TO_DATE"
-            exit 0
-        fi
-
-        # Try incremental
-        if git merge-base --is-ancestor "$LOCAL_TIP" "$REMOTE_BRANCH" 2>/dev/null; then
-            git bundle create "$REMOTE_BUNDLE" "$LOCAL_TIP..$REMOTE_BRANCH" -- 2>/dev/null && {
-                echo "INCREMENTAL"
-                exit 0
-            }
-        fi
-
-        # Fall back to full
-        git bundle create "$REMOTE_BUNDLE" "$REMOTE_BRANCH" -- 2>/dev/null && {
-            echo "FULL"
-            exit 0
-        }
-
-        echo "BUNDLE_FAILED"
-REMOTEOF
-    )
-else
-    # No local branch - need full bundle
-    BUNDLE_CREATED=$(ssh $HIVE_SSH_ID "$HOST" bash -s <<REMOTEOF
-        set -e
-        cd "$REMOTE_PATH" 2>/dev/null || { echo "REPO_NOT_FOUND"; exit 0; }
-        git rev-parse --verify "$REMOTE_BRANCH" >/dev/null 2>&1 || { echo "BRANCH_NOT_FOUND"; exit 0; }
-        git bundle create "$REMOTE_BUNDLE" "$REMOTE_BRANCH" -- 2>/dev/null && {
-            echo "FULL"
-            exit 0
-        }
-        echo "BUNDLE_FAILED"
-REMOTEOF
-    )
-fi
-
-# Handle remote errors
-case "$BUNDLE_CREATED" in
-    REPO_NOT_FOUND)
-        echo -e "${RED}Error: repo '$REPO_NAME' not found at $REMOTE_PATH on $HOST${NC}"
-        exit 1 ;;
-    BRANCH_NOT_FOUND)
-        echo -e "${RED}Error: branch '$REMOTE_BRANCH' not found on remote repo '$REPO_NAME'${NC}"
-        exit 1 ;;
-    UP_TO_DATE)
-        echo -e "${YELLOW}[$REPO_NAME] Already up to date.${NC}"
-        exit 0 ;;
-    BUNDLE_FAILED)
-        echo -e "${RED}Error: failed to create bundle on remote${NC}"
-        exit 1 ;;
-    INCREMENTAL)
-        echo -e "${BLUE}Incremental bundle created on remote${NC}" ;;
-    FULL)
-        echo -e "${BLUE}Full bundle created on remote${NC}" ;;
-    *)
-        echo -e "${RED}Unexpected response from remote: $BUNDLE_CREATED${NC}"
-        exit 1 ;;
+echo -e "${BLUE}Fetching${NC} $REPO_NAME@$REMOTE_BRANCH from $WORKER into quarantine"
+REMOTE_BUNDLE="/tmp/hive-fetch-$$-$(date +%s).bundle"
+# shellcheck disable=SC2029
+STATE=$(ssh "${SSH_ID[@]}" "$HOST" bash -s -- "$(printf '%q ' "$REMOTE_PATH" "$REMOTE_BRANCH" "$REMOTE_BUNDLE" "$((MAX_MB * 1048576))" "${BASES[@]}")" <<'REMOTE'
+set -euo pipefail
+path="${1/#\~/$HOME}" branch="$2" out="$3" max="$4"; shift 4
+cd "$path" 2>/dev/null || { echo REPO_NOT_FOUND; exit 0; }
+git rev-parse -q --verify "refs/heads/$branch^{commit}" >/dev/null || { echo BRANCH_NOT_FOUND; exit 0; }
+not=()
+for b in "$@"; do git cat-file -e "$b^{commit}" 2>/dev/null && not+=("^$b"); done
+if ! git bundle create -q "$out" "refs/heads/$branch" "${not[@]}" 2>/dev/null; then echo UP_TO_DATE; exit 0; fi
+size=$(stat -c %s "$out")
+if [ "$size" -gt "$max" ]; then rm -f "$out"; echo "TOO_LARGE $size"; exit 0; fi
+echo "OK $size"
+REMOTE
+)
+case "$STATE" in
+    REPO_NOT_FOUND) echo -e "${RED}Error: no repo at $REMOTE_PATH on $HOST${NC}" >&2; exit 1 ;;
+    BRANCH_NOT_FOUND) echo -e "${RED}Error: no branch $REMOTE_BRANCH in $REMOTE_PATH${NC}" >&2; exit 1 ;;
+    UP_TO_DATE) echo -e "${YELLOW}[$REPO_NAME] nothing new on $WORKER:$REMOTE_BRANCH${NC}"; exit 0 ;;
+    TOO_LARGE*) echo -e "${RED}Error: bundle of ${STATE#TOO_LARGE } bytes is over --max-size ${MAX_MB} MiB${NC}" >&2; exit 1 ;;
+    OK*) ;;
+    *) echo -e "${RED}Unexpected answer from the worker: $STATE${NC}" >&2; exit 1 ;;
 esac
 
-# Transfer bundle back
-LOCAL_BUNDLE=$(mktemp "/tmp/${REPO_NAME}-XXXXXX.bundle")
-trap "rm -f '$LOCAL_BUNDLE'; ssh $HIVE_SSH_ID '$HOST' 'rm -f \"$REMOTE_BUNDLE\"' 2>/dev/null || true" EXIT
+LOCAL_BUNDLE=$(mktemp "${TMPDIR:-/tmp}/hive-fetch-XXXXXX")
+# shellcheck disable=SC2064
+trap "rm -f '$LOCAL_BUNDLE'" EXIT
+scp "${SSH_ID[@]}" -q "$HOST:$REMOTE_BUNDLE" "$LOCAL_BUNDLE"
+# shellcheck disable=SC2029
+ssh "${SSH_ID[@]}" "$HOST" "rm -f $(printf '%q' "$REMOTE_BUNDLE")" || true
+size=$(stat -c %s "$LOCAL_BUNDLE")
+[ "$size" -le "$((MAX_MB * 1048576))" ] || { echo -e "${RED}Error: bundle over --max-size${NC}" >&2; exit 1; }
 
-echo -e "${BLUE}Transferring bundle...${NC}"
-scp $HIVE_SSH_ID -q "$HOST:$REMOTE_BUNDLE" "$LOCAL_BUNDLE"
-ssh $HIVE_SSH_ID "$HOST" "rm -f '$REMOTE_BUNDLE'" 2>/dev/null || true
+git -c core.hooksPath=/dev/null -c fetch.fsckObjects=true -c transfer.fsckObjects=true \
+    fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head "$LOCAL_BUNDLE" "+refs/heads/$REMOTE_BRANCH:$INCOMING"
+NEW=$(git rev-parse "$INCOMING")
 
-BUNDLE_SIZE=$(du -h "$LOCAL_BUNDLE" | cut -f1)
-echo -e "Bundle: ${BUNDLE_SIZE}"
-
-# Apply locally
-CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
-
-if git rev-parse --verify "$LOCAL_BRANCH" >/dev/null 2>&1; then
-    # Branch exists locally
-    if [ "$CURRENT_BRANCH" = "$LOCAL_BRANCH" ]; then
-        # We're on the target branch
-        if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
-            echo -e "${YELLOW}Warning: uncommitted changes - stashing${NC}"
-            git stash push -m "repo-fetch auto-stash $(date +%Y%m%d-%H%M%S)"
-        fi
-        git fetch "$LOCAL_BUNDLE" "$REMOTE_BRANCH"
-        if git merge --ff-only FETCH_HEAD 2>/dev/null; then
-            echo -e "${GREEN}Fast-forwarded '$LOCAL_BRANCH'${NC}"
-        else
-            echo -e "${YELLOW}Cannot fast-forward. Resetting to remote state...${NC}"
-            git reset --hard FETCH_HEAD
-            echo -e "${GREEN}Reset '$LOCAL_BRANCH' to remote state${NC}"
-        fi
-    else
-        # On a different branch - update the ref
-        git fetch "$LOCAL_BUNDLE" "$REMOTE_BRANCH:$LOCAL_BRANCH"
-        git checkout "$LOCAL_BRANCH"
-        echo -e "${GREEN}Updated and checked out '$LOCAL_BRANCH'${NC}"
-    fi
-else
-    # Branch doesn't exist locally - create it
-    git fetch "$LOCAL_BUNDLE" "$REMOTE_BRANCH:$LOCAL_BRANCH"
-    git checkout "$LOCAL_BRANCH"
-    echo -e "${GREEN}Created and checked out '$LOCAL_BRANCH'${NC}"
+base=""
+if [ -n "$SENT" ] && git cat-file -e "$SENT^{commit}" 2>/dev/null; then
+    base="$SENT"
+elif git rev-parse -q --verify "refs/heads/$LOCAL_BRANCH" >/dev/null; then
+    base=$(git merge-base "refs/heads/$LOCAL_BRANCH" "$NEW" || true)
 fi
 
-NEW_TIP=$(git rev-parse "$LOCAL_BRANCH")
-echo -e "${GREEN}[$REPO_NAME] Fetched ${REPO_NAME}@${REMOTE_BRANCH} → ${LOCAL_BRANCH} ($NEW_TIP) from $HOST:$REMOTE_PATH${NC}"
+echo ""
+echo -e "${GREEN}[$REPO_NAME] $WORKER:$REMOTE_BRANCH is at ${NEW:0:12}, quarantined in $INCOMING${NC}"
+if [ -n "$SENT" ]; then
+    if git merge-base --is-ancestor "$SENT" "$NEW" 2>/dev/null; then
+        echo "It builds on what you last sent (${SENT:0:12})."
+    else
+        echo -e "${YELLOW}It does NOT contain what you last sent (${SENT:0:12}): history was rewritten on the worker.${NC}"
+    fi
+fi
+range="$NEW"
+[ -n "$base" ] && range="$base..$NEW"
+count=$(git rev-list --count "$range")
+echo ""
+echo "Commits ($count):"
+git log --no-decorate --format='  %h %an: %s' -n 50 "$range"
+[ "$count" -gt 50 ] && echo "  ... $((count - 50)) more"
+if [ -n "$base" ]; then
+    echo ""
+    echo "Diff against ${base:0:12}:"
+    git diff --stat=100 "$base" "$NEW" | tail -n 25
+fi
+
+if [ -n "$(gate_admin 2>/dev/null || true)" ] && [ -n "${HIVE_WORKER_NAME:-}" ]; then
+    mapfile -t shas < <(git rev-list -n 500 "$range")
+    if [ "${#shas[@]}" -gt 0 ] && receipts=$(gate_ctl receipts-for "$HIVE_WORKER_NAME" "${shas[@]}" 2>/dev/null); then
+        echo ""
+        echo "Gate receipts:"
+        RECEIPTS="$receipts" python3 -I -c '
+import json, os, sys
+found = {}
+for r in json.loads(os.environ["RECEIPTS"]):
+    for old, new in r["commits"]:
+        found[old] = (new, r)
+shas = sys.argv[1:]
+hit = [s for s in shas if s in found]
+for s in hit:
+    new, r = found[s]
+    print(f"  {s[:12]} pushed signed as {new[:12]} to {r.get(\"branch\")} (request #{r[\"request\"]}, approved by {r.get(\"approved_by\")})")
+print(f"  {len(shas) - len(hit)} of {len(shas)} commits were not pushed through the gate")
+' "${shas[@]}"
+    fi
+fi
+echo ""
+echo "Integrate with: hive repo accept ${HIVE_WORKER_NAME:-$WORKER} $REMOTE_BRANCH${LOCAL_BRANCH:+ --as $LOCAL_BRANCH}"

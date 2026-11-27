@@ -459,3 +459,29 @@ def test_ui_approve_passes_the_digest(gw):
 
 def test_frames_are_length_prefixed():
     assert list(D.unpack_frames(struct.pack("!BI", 1, 2) + b"hi" + struct.pack("!BI", 3, 1) + b"\x00")) == [(1, b"hi"), (3, b"\x00")]
+
+
+def test_ui_state_has_an_inbox_by_caller_and_suspend_works_from_the_ui(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    _, d = gh(gw, ["issue", "list", "-R", "other/repo"])
+    gw.password_hash = lambda: "set"
+    h = http(gw, "/api/state", {})
+    h.session = lambda: {"ip": OP}
+    h.path = "/api/state"
+    D.UIHandler.do_GET(h)
+    state = h.replies[0][1]
+    assert [x["id"] for x in state["inbox"]] == [d["id"], r["id"]] and {x["caller"] for x in state["inbox"]} == {"worker:a"}
+    h = http(gw, "/api/client", {"node": "worker:a", "action": "suspend"})
+    D.UIHandler.admin_post(h, "/api/client", {"node": "worker:a", "action": "suspend"}, OP)
+    assert h.replies[0][1]["ok"] and gw.clients["worker:a"]["status"] == "suspended"
+    assert gw.store.get(r["id"])["status"] == "cancelled"
+
+
+def test_ui_settles_unknown_requests(gw):
+    gw.fake.err, gw.fake.code = b"connection reset\n", 1
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    gw.approve(r["id"], "t")
+    settle(gw, r["id"], "unknown")
+    h = http(gw, "/api/reconcile", {"id": r["id"], "outcome": "failed"})
+    D.UIHandler.admin_post(h, "/api/reconcile", {"id": r["id"], "outcome": "failed"}, OP)
+    assert h.replies[0][1]["ok"] and gw.store.get(r["id"])["status"] == "failed"

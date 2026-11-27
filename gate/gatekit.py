@@ -48,6 +48,9 @@ class Wire:
         return ex[-1][0] if ex else None
 
 
+REAL_RUN = []   # the real subprocess.run and Popen, for ssh-keygen in local_tools tests
+
+
 class FakeProc:
     def __init__(self, out, err, code):
         self.pid = 1
@@ -66,6 +69,8 @@ class FakeGh:
         self.out, self.err, self.code = b"ok\n", b"", 0
 
     def popen(self, argv, cwd=None, **kw):
+        if list(argv)[:1] == ["ssh-keygen"] and REAL_RUN:
+            return REAL_RUN[1](argv, cwd=cwd, **kw)
         self.calls.append(list(argv))
         for a in argv:
             flag, _, val = a.partition("=")
@@ -75,8 +80,24 @@ class FakeGh:
         return FakeProc(self.out, self.err, self.code)
 
     def run(self, cmd, **kw):
+        if cmd[:1] == ["ssh-keygen"] and REAL_RUN:
+            return REAL_RUN[0](cmd, **kw)
         self.git.append(list(cmd))
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+
+class FakeSigner:
+    """Deterministic stand-in for the gate key: a signature is the namespace and the sha256 of the data."""
+
+    def sign(self, data, namespace):
+        import hashlib
+        return f"fakesig:{namespace}:{hashlib.sha256(data).hexdigest()}"
+
+    def public(self):
+        return "ssh-ed25519 FAKEGATEKEY"
+
+    def worker_key(self, name, create=True):
+        return f"/nonexistent/{name}_ed25519"
 
 
 def make_pubkey(seed: bytes) -> str:
@@ -88,8 +109,10 @@ def make_pubkey(seed: bytes) -> str:
 def no_processes(monkeypatch, request):
     """The daemon under test never starts gh, git or tailscale; a test that needs one patches it in.
     Tests marked local_gh run the installed gh's local help (never a request) and are exempt."""
-    if request.node.get_closest_marker("local_gh"):
+    if request.node.get_closest_marker("local_gh") or request.node.get_closest_marker("local_tools"):
+        REAL_RUN[:] = [D.subprocess.run, D.subprocess.Popen]
         return
+    REAL_RUN[:] = []
 
     def refuse(*a, **k):
         raise AssertionError(f"test tried to run a process: {a[0] if a else k}")
@@ -97,9 +120,9 @@ def no_processes(monkeypatch, request):
     monkeypatch.setattr(D.subprocess, "Popen", refuse)
 
 
-def build(monkeypatch, policy=None, **cfg):
+def build(monkeypatch, policy=None, fake_gh=True, **cfg):
     with patch.object(D, "load_config", return_value={"approval_timeout_s": 60, "telegram": {}, **cfg}), \
-            patch.object(D, "DB_PATH", ":memory:"):
+            patch.object(D, "DB_PATH", ":memory:"), patch.object(D, "KEY_DIR", "/nonexistent/hive-test-keys"):
         g = D.Gateway()
     g.sent = []
     g.notify = lambda event, text, **k: g.sent.append((event, text, k)) or len(g.sent)
@@ -108,9 +131,11 @@ def build(monkeypatch, policy=None, **cfg):
     g.policy = lambda: pol
     g.node_info = lambda ip: {"id": NODES.get(ip, "ip:" + ip), "name": "", "user": ""}
     g.github = lambda path: (_ for _ in ()).throw(LookupError("no GitHub in tests"))
+    g.signer = FakeSigner()
     g.fake = FakeGh()
-    monkeypatch.setattr(D.subprocess, "Popen", g.fake.popen)
-    monkeypatch.setattr(D.subprocess, "run", g.fake.run)
+    if fake_gh:
+        monkeypatch.setattr(D.subprocess, "Popen", g.fake.popen)
+        monkeypatch.setattr(D.subprocess, "run", g.fake.run)
     for n, fp in (("a", FP_A), ("b", FP_B)):
         g.clients["worker:" + n] = {"status": "allowed", "kind": "worker", "key_fp": fp, "pubkey": "", "first_seen": 0,
                                     "last_seen": None, "ips": [], "nodes": ["node:" + n], "name": n,

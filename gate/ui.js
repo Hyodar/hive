@@ -80,9 +80,14 @@ function sel(id, value) { const e = $(id); e.innerHTML = modeOpts(value); e.clas
 function fmtSize(b) { if (b < 1048576) return Math.round(b / 1024) + ' KB'; if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB'; return (b / 1073741824).toFixed(2) + ' GB'; }
 
 /* history rows, shared by the home history and the calls page */
+function receiptPane(r) {
+  if (!r.receipt) return '';
+  const ok = r.receipt_valid;
+  return `<div><div class="pane-l">receipt · signature ${ok ? '<span class="ok">valid</span>' : '<span class="bad">does not verify</span>'}</div><pre>${esc(JSON.stringify(r.receipt.receipt, null, 2))}</pre></div>`;
+}
 function outRow(r) {
   const long = r.cmdline && r.cmdline.length > 140;
-  return `<tr class="out"><td colspan="6"><div class="panes">${long ? `<div><div class="pane-l">command</div><pre>${esc(r.cmdline)}</pre></div>` : ''}${(r.agent_text || []).map(x => `<div><div class="pane-l">agent text: ${esc(x.label)}</div><pre>${esc(x.text)}</pre></div>`).join('')}<div><div class="pane-l">output${r.output_truncated ? ' (truncated)' : ''}${r.evicted ? ' (evicted)' : ''}</div><pre>${esc(r.output_text || '(empty)')}</pre></div></div></td></tr>`;
+  return `<tr class="out"><td colspan="6"><div class="panes">${receiptPane(r)}${long ? `<div><div class="pane-l">command</div><pre>${esc(r.cmdline)}</pre></div>` : ''}${(r.agent_text || []).map(x => `<div><div class="pane-l">agent text: ${esc(x.label)}</div><pre>${esc(x.text)}</pre></div>`).join('')}<div><div class="pane-l">output${r.output_truncated ? ' (truncated)' : ''}${r.evicted ? ' (evicted)' : ''}</div><pre>${esc(r.output_text || '(empty)')}</pre></div></div></td></tr>`;
 }
 function statusSub(r) {
   const parts = [];
@@ -160,6 +165,35 @@ function agentHtml(r) {
   if (!t.length) return '';
   return `<details class="agent"><summary>agent text (not checked by the gate)</summary>${t.map(x => `<div class="pane-l">${esc(x.label)}</div><pre>${esc(x.text)}</pre>`).join('')}</details>`;
 }
+function unknownHtml(r) {
+  return `<article class="card attn req" id="req-${r.id}">
+    <div class="req-h"><span class="rid">#${r.id}</span><span class="op">${esc(r.op)}</span><span class="arrow">→</span><span class="repo">${esc(r.repo || 'none')}</span>${badge('unknown', 'bad')}<span class="age" data-ts="${r.created_at}">${ago(r.created_at)}</span></div>
+    <pre>${esc(r.cmdline)}</pre>
+    <div class="facts"><span><em>why</em>${esc(r.reason || '')}</span></div>
+    <div class="actions">
+      <button class="small ok" data-ract="done" data-id="${r.id}">it happened</button>
+      <button class="small danger" data-ract="failed" data-id="${r.id}">it did not</button>
+      <button class="small ghost" data-retry="${r.id}">retry as a new request</button>
+    </div>
+    <p class="note">The gate could not tell whether GitHub applied this. Check GitHub, then settle it.</p>
+  </article>`;
+}
+function closedHtml(r) {
+  return `<div class="closed">${badge(r.status, TONE[r.status])} <b>#${r.id}</b> <code>${esc(r.op)}</code> ${esc(r.repo || '')} <span class="muted">${esc(r.reason || '')}</span> <span class="age" data-ts="${r.created_at}">${ago(r.created_at)}</span></div>`;
+}
+function inboxHtml(s) {
+  const groups = new Map();
+  for (const r of s.inbox || []) { const k = r.caller || '?'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  if (!groups.size) return '<p class="empty">nothing waiting</p>';
+  const callers = new Map((s.clients || []).map(c => [c.id || c.node, c]));
+  return [...groups.entries()].map(([cid, rows]) => {
+    const c = callers.get(cid) || {}, name = c.name || cid.replace(/^worker:/, ''), susp = c.status === 'suspended';
+    const pend = rows.filter(r => r.status === 'queued'), unk = rows.filter(r => r.status === 'unknown'), rest = rows.filter(r => r.status !== 'queued' && r.status !== 'unknown');
+    return `<section class="group"><div class="group-h"><b>${esc(name)}</b>${badge(c.status || '?', TONE[c.status])}<span class="muted">${pend.length} waiting · ${unk.length} unknown · ${rest.length} closed</span>
+      <span class="end"><button class="small ${susp ? 'ok' : 'danger'}" data-cact="${susp ? 'resume' : 'suspend'}" data-node="${esc(cid)}">${susp ? 'resume' : 'suspend'}</button></span></div>
+      ${pend.map(r => pendingHtml(r, s)).join('')}${unk.map(unknownHtml).join('')}${rest.length ? `<div class="closed-list">${rest.map(closedHtml).join('')}</div>` : ''}</section>`;
+  }).join('');
+}
 function callerHtml(c) {
   return `<div class="card caller${c.status === 'pending' ? ' attn' : ''}">
     <div>
@@ -169,6 +203,7 @@ function callerHtml(c) {
     <div class="actions">
       ${c.status !== 'allowed' ? `<button class="small ok" data-cact="allow" data-node="${esc(c.node)}">✓ allow</button>` : ''}
       ${c.status !== 'denied' ? `<button class="small danger" data-cact="deny" data-node="${esc(c.node)}">✕ deny</button>` : ''}
+      ${c.kind === 'worker' ? `<button class="small ${c.status === 'suspended' ? 'ok' : 'danger'}" data-cact="${c.status === 'suspended' ? 'resume' : 'suspend'}" data-node="${esc(c.node)}">${c.status === 'suspended' ? 'resume' : 'suspend'}</button>` : ''}
       <button class="small ghost" data-cact="forget" data-node="${esc(c.node)}">forget</button>
     </div>
   </div>`;
@@ -180,12 +215,12 @@ function render() {
   $('#pending-count').textContent = s.pending.length ? `${s.pending.length} waiting` : '';
   $('#pending-count').className = 'count' + (s.pending.length ? ' warn' : '');
 
-  const pendKey = JSON.stringify([s.pending, s.allow_self_approval]);
+  const pendKey = JSON.stringify([s.inbox, s.allow_self_approval, (s.clients || []).map(c => [c.node, c.status])]);
   if (pendKey !== lastPendKey) {
     lastPendKey = pendKey;
     const reasons = new Map($$('[data-reason]').map(i => [i.dataset.reason, i.value]));
     const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.reason : undefined;
-    $('#pending').innerHTML = s.pending.length ? s.pending.map(r => pendingHtml(r, s)).join('') : '<p class="empty">nothing waiting</p>';
+    $('#pending').innerHTML = inboxHtml(s);
     $$('[data-reason]').forEach(i => { if (reasons.has(i.dataset.reason)) i.value = reasons.get(i.dataset.reason); if (i.dataset.reason === focused) i.focus(); });
   }
 
@@ -347,6 +382,8 @@ document.addEventListener('click', ev => {
   const b = ev.target.closest('button'); if (!b || b.disabled) return;
   act(async () => {
     if (b.dataset.cact) { const r = await api('/api/client', {node: b.dataset.node, action: b.dataset.cact}); toast(r.msg || 'done'); refresh(); }
+    else if (b.dataset.ract) { const r = await api('/api/reconcile', {id: +b.dataset.id, outcome: b.dataset.ract}); toast(r.msg || 'done'); refresh(); }
+    else if (b.dataset.retry) { const r = await api('/api/retry', {id: +b.dataset.retry}); toast(r.msg || 'done'); refresh(); }
     else if (b.dataset.act) {
       const inp = $(`[data-reason="${b.dataset.id}"]`);
       const r = await api('/api/' + b.dataset.act, {id: +b.dataset.id, digest: b.dataset.digest || '', reason: b.dataset.act === 'deny' && inp ? inp.value.trim() : ''});

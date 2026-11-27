@@ -33,6 +33,9 @@ Gate (from the manager):
   gate allow|deny <worker>          answer a held worker or block one
   gate approve|reject <id>          answer a pending request
   gate reconcile|retry <id>         settle or resend a request whose outcome is unknown
+  gate receipt <id> [--verify]      the signed receipt of a write that ran
+  gate verify                       check the gate's audit log offline
+  gate signing-key <worker>         the worker's commit-signing key, for GitHub
   gate policy [...]                 show or change the policy
 
 Workers:
@@ -42,6 +45,7 @@ Workers:
   worker enroll <name>              (re)enroll the worker's caller key with the gate
   worker suspend|resume <name>      contain a worker or undo it
   worker egress <name>              push the egress allowlist and load the filter
+  worker logs <name>                ship finished session recordings to the gate
   worker set quick-ssh --name <n>   set up passwordless ssh to a worker
   worker ssh <name>                 ssh into a worker
 
@@ -49,7 +53,8 @@ Repositories (refspec: <local_branch>[:<repo_name>][@<remote_branch>]):
   repo add <worker> [name]          register the current repo on a worker
   repo ls [worker] | rm <w> <name>  list or remove registrations
   repo send <worker> [refspec]      send the current repo to a worker
-  repo fetch <worker> [refspec]     fetch a branch back from a worker
+  repo fetch <worker> [refspec]     fetch a branch from a worker into quarantine (refs/hive/incoming/...)
+  repo accept <worker> <branch>     fast-forward or create the local branch from the quarantined one
   repo ssh <worker> [repo_name]     ssh into the worker at the repo directory
 
 General:
@@ -123,6 +128,7 @@ case "$CMD" in
             add|ls|list|rm|remove) exec bash "$HIVE_TOOLS/repo/repo-registry.sh" "$SUBCMD" "$@" ;;
             send|fetch) repo_transfer "$SUBCMD" "$@" ;;
             apply) exec bash "$HIVE_TOOLS/repo/repo-apply" "$@" ;;
+            accept) exec bash "$HIVE_TOOLS/repo/repo-accept" "$@" ;;
             ssh) repo_ssh "$@" ;;
             help|--help|-h|"") show_help ;;
             *) die "Unknown repo command: $SUBCMD (see 'hive help')" ;;

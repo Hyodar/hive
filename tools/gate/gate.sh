@@ -25,6 +25,9 @@ On the manager:
   reconcile <id> done|failed [note]   settle a request whose outcome is unknown, after checking GitHub
   retry <id>                    send an unknown or failed request again (a new request, judged afresh)
   policy [edit | set-repo <owner/repo> <reads> <writes> | rm-repo <owner/repo>]
+  receipt <id> [--verify]       the signed receipt of a write that ran; --verify checks it against the pinned gate key
+  verify                        fetch the audit log and check its hash chain and signatures here, offline
+  signing-key <worker>          the worker's commit-signing key, to add to GitHub (Settings, SSH keys, signing)
   ctl <args...>                 any other ghgatectl command
 USAGE
 }
@@ -48,9 +51,63 @@ gate_use() {
     # shellcheck disable=SC2016
     config_set '.gate = {host: $h, admin: $a, host_key: $k}' --arg h "$host" --arg a "$admin" --arg k "$key"
     ok "Gate set to $host (admin $admin)"
+    local signing
+    if signing=$(gate_ctl gate-key 2>/dev/null) && [[ "$signing" == ssh-ed25519\ * ]]; then
+        # shellcheck disable=SC2016
+        config_set '.gate.signing_key = $s' --arg s "$signing"
+        ok "Pinned the gate's signing key for receipts and the audit log"
+    else
+        warn "Could not read the gate's signing key yet; rerun 'hive gate use $host' once the daemon runs"
+    fi
     if [ "$check" = true ]; then
         gate_ctl status | head -3
     fi
+}
+
+verifier() {
+    local repo
+    repo="$(cd "$TOOLS/.." && pwd)"
+    [ -f "$repo/gate/hive_verify.py" ] || repo=$(cat "$HIVE_DIR/.source_repo" 2>/dev/null || true)
+    [ -f "$repo/gate/hive_verify.py" ] || die "gate/hive_verify.py not found next to the hive tools"
+    echo "$repo/gate/hive_verify.py"
+}
+
+pinned_key() {
+    local key
+    key=$(config_get '.gate.signing_key')
+    [ -n "$key" ] || die "No gate signing key pinned; run 'hive gate use <host>' while the daemon runs"
+    echo "$key"
+}
+
+gate_receipt() {
+    local id="" do_verify=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --verify) do_verify=true; shift ;;
+            -*) die "Unknown option: $1" ;;
+            *) id="$1"; shift ;;
+        esac
+    done
+    [[ "$id" =~ ^[0-9]+$ ]] || die "Usage: hive gate receipt <id> [--verify]"
+    local doc
+    doc=$(gate_ctl receipt "$id")
+    echo "$doc"
+    if [ "$do_verify" = true ]; then
+        local tmp
+        tmp=$(mktemp)
+        printf '%s\n' "$doc" > "$tmp"
+        python3 -I "$(verifier)" receipt "$tmp" --key "$(pinned_key)" >&2 || { rm -f "$tmp"; exit 1; }
+        rm -f "$tmp"
+    fi
+}
+
+gate_verify() {
+    local tmp rc=0
+    tmp=$(mktemp)
+    gate_ctl audit-export > "$tmp" || { rm -f "$tmp"; die "Could not export the audit log"; }
+    python3 -I "$(verifier)" audit "$tmp" --key "$(pinned_key)" || rc=$?
+    rm -f "$tmp"
+    return "$rc"
 }
 
 SUB="${1:-help}"
@@ -70,6 +127,9 @@ case "$SUB" in
     reject) [ $# -ge 1 ] || die "Usage: hive gate reject <id> [why]"; gate_ctl deny "$@" ;;
     policy)
         if [ "${1:-}" = edit ]; then gate_ctl -t policy edit; else gate_ctl policy "$@"; fi ;;
+    receipt) gate_receipt "$@" ;;
+    verify) gate_verify ;;
+    signing-key) [ $# -eq 1 ] || die "Usage: hive gate signing-key <worker>"; gate_ctl signing-key "$1" ;;
     ctl) gate_ctl "$@" ;;
     help|--help|-h) usage ;;
     *) usage >&2; exit 1 ;;

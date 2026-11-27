@@ -163,6 +163,44 @@ worker_resume() {
     ok "Worker '$name' resumed"
 }
 
+# ---- hive worker logs ----
+# Session recordings go from the worker to the gate through the manager; the worker never writes to
+# the gate. Shipped sessions are marked so the next run sends only new ones.
+worker_logs() {
+    local name="${1:-}" mode="${2:-ship}"
+    [ -n "$name" ] || die "Usage: hive worker logs <name> [--list | --keep <dir>]"
+    ensure_workers_file
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    if [ "$mode" = --list ]; then
+        echo "On the worker:"
+        worker_ssh "$name" "hive-record list"
+        echo "On the gate:"
+        gate_ctl logs-list "$name"
+        return
+    fi
+    local keep=""
+    if [ "$mode" = --keep ]; then
+        keep="${3:?Usage: hive worker logs <name> --keep <dir>}"
+        mkdir -p "$keep"
+    fi
+    local ids
+    ids=$(worker_ssh "$name" "hive-record list --unshipped --ids")
+    if [ -z "$ids" ]; then
+        echo "No finished sessions to ship from '$name'."
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    set -- $ids
+    echo "Shipping $# sessions from '$name' to the gate..."
+    if [ -n "$keep" ]; then
+        worker_ssh "$name" "sudo hive-record pack $*" | tee "$keep/$name-$(date +%Y%m%d-%H%M%S).tar.gz" | gate_ctl logs-store "$name"
+    else
+        worker_ssh "$name" "sudo hive-record pack $*" | gate_ctl logs-store "$name"
+    fi
+    worker_ssh "$name" "sudo hive-record mark $*"
+    ok "Shipped $# sessions"
+}
+
 # ---- hive worker enroll ----
 worker_enroll() {
     local name="${1:-}"
@@ -361,6 +399,7 @@ Usage: hive worker <command>
   enroll <name>                           (re)enroll the worker's caller key with the gate
   egress <name> [apply|status|off]        push ~/.hive/egress-allow.txt and load the default-deny filter
   suspend <name> | resume <name>          contain a worker (gate access, pending requests, egress) or undo it
+  logs <name> [--list | --keep <dir>]     ship finished session recordings to the gate
   set quick-ssh --name <n> true|false     set up or remove passwordless ssh
   ssh <name>                              ssh into a worker
 USAGE
@@ -377,6 +416,7 @@ case "$SUBCMD" in
     egress) worker_egress "$@" ;;
     suspend) worker_suspend "$@" ;;
     resume) worker_resume "$@" ;;
+    logs) worker_logs "$@" ;;
     set)
         SET_SUBCMD="${1:-}"
         shift || true

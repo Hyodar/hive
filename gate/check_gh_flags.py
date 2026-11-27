@@ -40,6 +40,8 @@ def problems(gh):
     if not m or m.group(1) != ops.GH_VERSION:
         found.append(f"{gh} is {m.group(1) if m else 'unknown'}, the tables are pinned to {ops.GH_VERSION}")
     for name, sp in sorted(ops.OPS.items()):
+        if sp.runner != "gh":
+            continue
         have = help_flags(gh, name)
         if not have:
             found.append(f"{name}: gh has no help for it")

@@ -1,0 +1,59 @@
+#!/bin/bash
+# repo-accept: integrate a quarantined branch fetched from a worker.
+#
+# Usage: repo-accept <worker> <branch> [--as <local_branch>]
+#
+# With no local branch of that name, the branch is created at the incoming commit. When the local
+# branch is an ancestor of it, the branch is fast-forwarded (with git merge --ff-only if it is checked
+# out, so local changes are protected). Otherwise nothing is overwritten: a new branch
+# hive/<worker>/<branch> is created and printed. Nothing is ever reset or force-moved.
+set -euo pipefail
+
+WORKER="" BRANCH="" TARGET=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --as) TARGET="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -*) echo "Unknown option: $1" >&2; exit 1 ;;
+        *)
+            if [ -z "$WORKER" ]; then WORKER="$1"
+            elif [ -z "$BRANCH" ]; then BRANCH="$1"
+            else echo "Too many arguments" >&2; exit 1
+            fi
+            shift ;;
+    esac
+done
+[ -n "$WORKER" ] && [ -n "$BRANCH" ] || { echo "Usage: hive repo accept <worker> <branch> [--as <local_branch>]" >&2; exit 1; }
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "Error: not in a git repository" >&2; exit 1; }
+WORKER="${WORKER//[^A-Za-z0-9._-]/_}"
+INCOMING="refs/hive/incoming/$WORKER/$BRANCH"
+NEW=$(git rev-parse -q --verify "$INCOMING^{commit}") || { echo "Error: nothing quarantined at $INCOMING (run hive repo fetch first)" >&2; exit 1; }
+TARGET="${TARGET:-$BRANCH}"
+git check-ref-format --branch "$TARGET" >/dev/null || { echo "Error: bad branch name $TARGET" >&2; exit 1; }
+
+if ! OLD=$(git rev-parse -q --verify "refs/heads/$TARGET^{commit}"); then
+    git branch -q "$TARGET" "$NEW"
+    echo "Created $TARGET at ${NEW:0:12}"
+    exit 0
+fi
+if [ "$OLD" = "$NEW" ]; then
+    echo "$TARGET is already at ${NEW:0:12}"
+    exit 0
+fi
+if git merge-base --is-ancestor "$OLD" "$NEW"; then
+    if [ "$(git branch --show-current)" = "$TARGET" ]; then
+        git -c core.hooksPath=/dev/null merge -q --ff-only "$NEW"
+    else
+        git update-ref -m "hive repo accept $WORKER/$BRANCH" "refs/heads/$TARGET" "$NEW" "$OLD"
+    fi
+    echo "Fast-forwarded $TARGET ${OLD:0:12} -> ${NEW:0:12}"
+    exit 0
+fi
+side="hive/$WORKER/$BRANCH"
+n=1
+while existing=$(git rev-parse -q --verify "refs/heads/$side^{commit}") && [ "$existing" != "$NEW" ]; do
+    n=$((n + 1))
+    side="hive/$WORKER/$BRANCH-$n"
+done
+git rev-parse -q --verify "refs/heads/$side" >/dev/null || git branch -q "$side" "$NEW"
+echo "$TARGET has diverged from the worker's branch; created $side at ${NEW:0:12} instead (merge or rebase it yourself)"
