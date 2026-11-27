@@ -27,13 +27,13 @@ fi
 WORKER_NAME=""
 WORKER_PASSWORD=""
 TAILSCALE_KEY=""
-NO_DESKTOP=false
+DESKTOP=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --name) WORKER_NAME="$2"; shift 2 ;;
         --password) WORKER_PASSWORD="$2"; shift 2 ;;
         --tailscale-key) TAILSCALE_KEY="$2"; shift 2 ;;
-        --no-desktop) NO_DESKTOP=true; shift ;;
+        --desktop) DESKTOP=true; shift ;;
         *) shift ;;
     esac
 done
@@ -228,7 +228,7 @@ const { chromium } = require('playwright');
 "
 ```
 
-For UI stories, always verify changes visually using Playwright before marking complete.
+Verify UI changes visually with Playwright before calling them done.
 CODEXEOF
 fi
 chown -R worker:worker "$WORKER_CODEX_DIR"
@@ -236,7 +236,7 @@ log_success "Codex Playwright instructions configured"
 
 # ---- Desktop & Remote Access ----
 
-if [ "$NO_DESKTOP" = false ]; then
+if [ "$DESKTOP" = true ]; then
     log_info "Installing VSCode..."
     if ! command -v code &>/dev/null; then
         wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > /tmp/packages.microsoft.gpg
@@ -258,7 +258,7 @@ if [ "$NO_DESKTOP" = false ]; then
     fi
     log_success "NoMachine"
 else
-    log_info "Skipping desktop environment (--no-desktop)"
+    log_info "Skipping desktop environment (pass --desktop to install it)"
     log_success "CLI-only mode"
 fi
 
@@ -275,19 +275,19 @@ fi
 log_info "Configuring firewall..."
 command -v ufw &>/dev/null || apt-get install -y ufw
 ufw allow ssh
-if [ "$NO_DESKTOP" = false ]; then
+if [ "$DESKTOP" = true ]; then
     ufw allow from 100.64.0.0/10 to any port 4000 proto tcp
     ufw allow from 100.64.0.0/10 to any port 4000 proto udp
     ufw deny 4000
 fi
 ufw --force enable
-if [ "$NO_DESKTOP" = false ]; then
+if [ "$DESKTOP" = true ]; then
     log_success "UFW (NoMachine restricted to Tailscale)"
 else
     log_success "UFW (SSH only)"
 fi
 
-if [ "$NO_DESKTOP" = false ]; then
+if [ "$DESKTOP" = true ]; then
     log_info "Installing Cinnamon desktop..."
     apt-get install -y cinnamon-desktop-environment lightdm
     systemctl set-default graphical.target
@@ -299,9 +299,6 @@ fi
 log_info "Installing agent tools..."
 mkdir -p "$CONFIG_DIR/tools"
 mkdir -p "$CONFIG_DIR/pending_prompts"
-mkdir -p "$CONFIG_DIR/ralph2/skills/prd"
-mkdir -p "$CONFIG_DIR/ralph2/skills/ralph"
-mkdir -p "$CONFIG_DIR/ralph2/skills/ralph-tasks"
 
 # Install hive (needed for repo apply)
 cp -r "$SCRIPT_DIR/tools/hive" "$CONFIG_DIR/tools/"
@@ -309,50 +306,12 @@ cp -r "$SCRIPT_DIR/tools/repo" "$CONFIG_DIR/tools/"
 cp "$SCRIPT_DIR/hive" "$BIN_DIR/hive"
 chmod +x "$BIN_DIR/hive"
 
-# Ralph2 files
-cp "$SCRIPT_DIR/tools/ralph2/ralph2.sh" "$CONFIG_DIR/ralph2/"
-cp "$SCRIPT_DIR/tools/ralph2/prd.json.example" "$CONFIG_DIR/ralph2/"
-[ -d "$SCRIPT_DIR/tools/ralph2/skills" ] && cp -r "$SCRIPT_DIR/tools/ralph2/skills/"* "$CONFIG_DIR/ralph2/skills/"
-chmod +x "$CONFIG_DIR/ralph2/ralph2.sh"
-
 # Standalone commands -> /usr/local/bin/
-cat > "$BIN_DIR/ralph2" << EOF
-#!/bin/bash
-exec "$CONFIG_DIR/ralph2/ralph2.sh" "\$@"
-EOF
-install -m 755 "$SCRIPT_DIR/tools/ralph2/prd" "$BIN_DIR/prd"
 install -m 755 "$SCRIPT_DIR/tools/telegram-bot/alertme" "$BIN_DIR/alertme"
 install -m 755 "$SCRIPT_DIR/tools/telegram-bot/promptme" "$BIN_DIR/promptme"
 install -m 755 "$SCRIPT_DIR/tools/telegram-bot/tgsetup" "$BIN_DIR/tgsetup"
 install -m 755 "$SCRIPT_DIR/tools/codex-account/codex-account" "$BIN_DIR/codex-account"
 install -m 755 "$SCRIPT_DIR/tools/claude-account/claude-account" "$BIN_DIR/claude-account"
-
-# Install skills globally for all AI tools
-log_info "Installing skills globally for all AI tools..."
-
-# Get the worker user's home directory
-WORKER_HOME=$(getent passwd worker | cut -d: -f6)
-
-# Amp skills -> ~/.config/amp/skills/
-AMP_SKILLS_DIR="$WORKER_HOME/.config/amp/skills"
-mkdir -p "$AMP_SKILLS_DIR"
-cp -r "$CONFIG_DIR/ralph2/skills/"* "$AMP_SKILLS_DIR/"
-chown -R worker:worker "$WORKER_HOME/.config/amp" 2>/dev/null || true
-log_success "Amp skills -> $AMP_SKILLS_DIR"
-
-# Claude Code skills -> ~/.claude/skills/
-CLAUDE_SKILLS_DIR="$WORKER_HOME/.claude/skills"
-mkdir -p "$CLAUDE_SKILLS_DIR"
-cp -r "$CONFIG_DIR/ralph2/skills/"* "$CLAUDE_SKILLS_DIR/"
-chown -R worker:worker "$WORKER_HOME/.claude" 2>/dev/null || true
-log_success "Claude skills -> $CLAUDE_SKILLS_DIR"
-
-# Codex: no native skill system, but install to ~/.codex/skills/ for reference
-CODEX_SKILLS_DIR="$WORKER_HOME/.codex/skills"
-mkdir -p "$CODEX_SKILLS_DIR"
-cp -r "$CONFIG_DIR/ralph2/skills/"* "$CODEX_SKILLS_DIR/"
-chown -R worker:worker "$WORKER_HOME/.codex" 2>/dev/null || true
-log_success "Codex skills -> $CODEX_SKILLS_DIR"
 
 # Telegram bot service
 cp "$SCRIPT_DIR/tools/telegram-bot/agent_telegram_bot.py" "$CONFIG_DIR/"

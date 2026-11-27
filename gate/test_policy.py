@@ -159,5 +159,12 @@ print("ok   stdin_sensitive graphql")
 v = P.redact(["api", "repos/a/b", "-X", "PATCH", "-F", "private=false", "-f", "private_key=abc"])
 print("ok   private=false stays visible, private_key does not" if v[5] == "private=false" and v[7] == "private_key=[redacted]" else f"FAIL redact private: {v}"); fails += v[5] != "private=false"
 
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+
+
+def test_all_checks_pass():
+    assert fails == 0
+
+
+if __name__ == "__main__":
+    print("FAILS:", fails)
+    sys.exit(1 if fails else 0)

@@ -256,7 +256,7 @@ worker_setup() {
     local NAME=""
     local PASSWORD=""
     local TAILSCALE_KEY=""
-    local NO_DESKTOP=false
+    local DESKTOP=false
     local SSH_KEY=""
 
     while [[ $# -gt 0 ]]; do
@@ -264,7 +264,7 @@ worker_setup() {
             --name) NAME="$2"; shift 2 ;;
             --password) PASSWORD="$2"; shift 2 ;;
             --tailscale-key) TAILSCALE_KEY="$2"; shift 2 ;;
-            --no-desktop) NO_DESKTOP=true; shift ;;
+            --desktop) DESKTOP=true; shift ;;
             --ssh-key) SSH_KEY="$2"; shift 2 ;;
             --help|-h)
                 cat <<EOF
@@ -277,7 +277,7 @@ Arguments:
   --name            Tailscale machine name for this worker (also sets hostname)
   --password        Password for the 'worker' user (default: SSH key only)
   --tailscale-key   Tailscale auth key for non-interactive setup
-  --no-desktop      Skip NoMachine, Cinnamon, and VSCode (CLI-only worker)
+  --desktop         Also install Cinnamon, NoMachine and VSCode (default: CLI only)
   --ssh-key         SSH key to use for accessing this machine (stored in metadata)
 
 This will:
@@ -335,10 +335,10 @@ EOF
     else
         echo "  Tailscale: manual (interactive SSH at end)"
     fi
-    if [ "$NO_DESKTOP" = true ]; then
-        echo "  Desktop:   none (CLI-only)"
-    else
+    if [ "$DESKTOP" = true ]; then
         echo "  Desktop:   Cinnamon + NoMachine"
+    else
+        echo "  Desktop:   none (CLI-only)"
     fi
     if [ -n "$SSH_KEY" ]; then
         echo "  SSH key:   $SSH_KEY"
@@ -387,8 +387,8 @@ EOF
     if [ -n "$TAILSCALE_KEY" ]; then
         INSTALL_ARGS="$INSTALL_ARGS --tailscale-key '$TAILSCALE_KEY'"
     fi
-    if [ "$NO_DESKTOP" = true ]; then
-        INSTALL_ARGS="$INSTALL_ARGS --no-desktop"
+    if [ "$DESKTOP" = true ]; then
+        INSTALL_ARGS="$INSTALL_ARGS --desktop"
     fi
     ssh $SETUP_SSH_ID -t "$HOST" "cd ~/agent-setup && sudo bash tools/hive/install-worker.sh $INSTALL_ARGS"
 

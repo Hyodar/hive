@@ -325,5 +325,12 @@ check("a gh client node may not reach the UI", "not an operator" in h.allowed()[
 h = http(g, "/", {}, ip=OP)
 check("an operator node may", h.allowed()[0])
 
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+
+
+def test_all_checks_pass():
+    assert fails == 0
+
+
+if __name__ == "__main__":
+    print("FAILS:", fails)
+    sys.exit(1 if fails else 0)
