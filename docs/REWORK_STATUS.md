@@ -24,11 +24,19 @@ The gate owns the only Telegram bot. The manager's bot, `tgsetup` and the per-wo
 
 `hive worker suspend|resume` suspends the caller on the gate (calls fail, pending requests cancelled, tailnet addresses dropped by the gate firewall via `ghgatectl nft-sync` and the `ghgate-suspend.path` unit) and switches the worker's egress filter to replies-to-ssh only. `hive-egress` on workers loads a default-deny nftables output table from the manager's `~/.hive/egress-allow.txt`, refreshed every ten minutes.
 
-## Phase 3: signed pushes, receipts, audit log, recordings, quarantine, inbox
+## Phase 3: signed pushes, receipts, audit log, recordings, quarantine, inbox (0daf4be)
 
 Each enrolled worker gets an SSH signing key that only the gate holds. `gh ghgate push` on a worker sends the commits GitHub lacks as a bundle (after a policy-checked `git-ls-remote`); the gate unbundles them into a bare mirror, refuses non-fast-forwards, re-signs every new commit with the worker's key (same tree, author, date and message, configured committer), shows commit count, diff stat and new head in the approval, and pushes with `--force-with-lease` on the tip it judged. Every write that runs gets a receipt signed with the gate key and stored with the request; `hive gate receipt <id> --verify` checks it against the key `hive gate use` pins. The audit table is append-only, hash-chained and signed per entry; `hive gate verify` checks the chain and signatures offline with `gate/hive_verify.py`.
 
 `hive-record` wraps `xclaude`, `xcodex` and `xamp` in `script(1)` with timing, a command log fed by a Claude Code PreToolUse hook and by the gh shim, compression and a 2 GiB budget; `hive worker logs` ships finished sessions through the manager into root-only `/var/lib/hive-logs/<worker>/` on the gate. `hive repo fetch` lands branches only in `refs/hive/incoming/<worker>/<branch>` (no hooks, fsck on, size cap) and reports commits, diff stat, whether the branch still builds on what was last sent (`repo send` now records it) and which commits have gate receipts; `hive repo accept` fast-forwards or creates a branch and never overwrites. The web UI's first section is an inbox of waiting, unknown, denied and expired requests grouped by worker, with suspend/resume per worker, reconcile/retry for unknown outcomes, and the receipt with its verification shown in a request's details.
+
+## What is left
+
+Nothing here has run on a real gate or worker: the suites run the daemon in-process with gh, Telegram and tailscale replaced, the Bash scripts against a fake ssh, and pushes against real git with a local remote in place of GitHub. The first real run should be a throwaway worker against a test repository, in this order: `hive gate init` on a fresh VM (the nftables files passed `nft -c` syntax checks only), `hive gate use`, `hive worker setup`, a read, an approved write, a `gh ghgate push`, `hive worker suspend`, `hive gate verify`.
+
+Before the gate replaces bob, two things need a decision. bob runs gh 2.103.3 while the operation tables are pinned to 2.87, so either `check_gh_flags.py` runs against 2.103 and the pin moves, or bob's gh is held at 2.87. bob's existing `policy.json` has no `workers` section and allows every read by default, so each worker should get its own repository list. The imported ghgate history was rewritten before this branch was published: the gate's tailnet address in the earlier README and the client repository names in the old `policy.json` are replaced with placeholders in every imported commit, and `~/ghgate` keeps the original history.
+
+The UI layout and the Telegram messages have not been seen on a phone. Tailscale ACLs (workers reach only the gate's port 22) and the provider firewall in front of the gate remain operator steps outside the repository.
 
 ## Decisions
 
