@@ -1,0 +1,148 @@
+#!/bin/bash
+# hive-egress: default-deny outbound traffic on a hive worker.
+#
+#   hive-egress apply     resolve /etc/hive/egress-allow.txt and load the ruleset (at boot, and by hive)
+#   hive-egress refresh   the same without output, run by hive-egress-refresh.timer as addresses change
+#   hive-egress suspend   drop everything except replies to inbound ssh, until resume (hive worker suspend)
+#   hive-egress resume    lift a suspension and apply the allowlist again
+#   hive-egress off       remove the ruleset
+#   hive-egress status    show the loaded table
+#   hive-egress print     print the ruleset apply would load, without loading it
+#
+# Allowed always: loopback, the tailnet (the gate, MagicDNS, other tailnet nodes), tailscaled's own
+# traffic (matched by its systemd cgroup), DHCP, the system resolver's upstream queries and time sync.
+# Everything else must be in the allowlist: hostnames (resolved now, refreshed by the timer), IPv4/IPv6
+# addresses or CIDRs, one per line, '#' starts a comment. Agents run as root and can undo this; it stops
+# accidents and naive exfiltration, the gate is the boundary that holds.
+set -euo pipefail
+
+ALLOW="${HIVE_EGRESS_ALLOW:-/etc/hive/egress-allow.txt}"
+MARKER="${HIVE_EGRESS_MARKER:-/etc/hive/egress-suspended}"
+TABLE=hive_egress
+
+die() { echo "hive-egress: $*" >&2; exit 1; }
+
+resolve() {
+    v4=() v6=()
+    local line entry
+    while IFS= read -r line || [ -n "$line" ]; do
+        entry="${line%%#*}"
+        entry="$(echo "$entry" | tr -d '[:space:]')"
+        [ -n "$entry" ] || continue
+        if [[ "$entry" =~ ^[0-9.]+(/[0-9]+)?$ ]]; then
+            v4+=("$entry")
+        elif [[ "$entry" =~ ^[0-9A-Fa-f:]+(/[0-9]+)?$ ]] && [[ "$entry" == *:* ]]; then
+            v6+=("$entry")
+        elif [[ "$entry" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            while read -r addr _; do
+                if [[ "$addr" == *:* ]]; then v6+=("$addr"); else v4+=("$addr"); fi
+            done < <(getent ahosts "$entry" | awk '{print $1}' | sort -u || true)
+        else
+            echo "hive-egress: skipping unreadable entry '$entry'" >&2
+        fi
+    done < "$ALLOW"
+}
+
+elements() {
+    local IFS=,
+    [ $# -gt 0 ] && echo "elements = { $* }"
+}
+
+# rules naming a cgroup or a user only when it exists: nft resolves them when the ruleset loads
+optional_rules() {
+    if [ -d /sys/fs/cgroup/system.slice/tailscaled.service ]; then
+        echo '    socket cgroupv2 level 2 "system.slice/tailscaled.service" accept comment "tailscaled itself"'
+    fi
+    if getent passwd systemd-resolve >/dev/null; then
+        echo '    meta skuid "systemd-resolve" meta l4proto { tcp, udp } th dport 53 accept comment "system resolver upstream"'
+    fi
+    if getent passwd systemd-timesync >/dev/null; then
+        echo '    meta skuid "systemd-timesync" udp dport 123 accept comment "time sync"'
+    fi
+}
+
+ruleset() {
+    local mode="$1"
+    cat <<NFT
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+  set allow4 { type ipv4_addr; flags interval; auto-merge; $(elements "${v4[@]}") }
+  set allow6 { type ipv6_addr; flags interval; auto-merge; $(elements "${v6[@]}") }
+  chain output {
+    type filter hook output priority filter; policy drop;
+    oif "lo" accept
+NFT
+    if [ "$mode" = suspend ]; then
+        cat <<NFT
+    ct direction reply tcp sport 22 accept comment "replies to inbound ssh only"
+  }
+}
+NFT
+        return
+    fi
+    cat <<NFT
+    ct state established,related accept
+    ip daddr 100.64.0.0/10 accept comment "tailnet: gate, MagicDNS, peers"
+    ip6 daddr fd7a:115c:a1e0::/48 accept comment "tailnet"
+$(optional_rules)
+    udp sport 68 udp dport 67 accept comment "dhcp"
+    udp sport 546 udp dport 547 accept comment "dhcpv6"
+    meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-router-solicit, nd-neighbor-advert } accept
+    ip daddr @allow4 accept
+    ip6 daddr @allow6 accept
+    counter comment "dropped: not in /etc/hive/egress-allow.txt"
+  }
+}
+NFT
+}
+
+load() {
+    local script
+    script="$(ruleset "$1")"
+    nft -c -f - <<<"$script" || die "nft rejected the ruleset"
+    nft -f - <<<"$script"
+}
+
+cmd="${1:-status}"
+if [ "$cmd" = print ]; then
+    [ -f "$ALLOW" ] || die "$ALLOW missing"
+    resolve
+    ruleset allow
+    exit 0
+fi
+[ "$EUID" -eq 0 ] || die "run as root"
+case "$cmd" in
+    apply|refresh)
+        if [ -e "$MARKER" ]; then
+            v4=() v6=()
+            load suspend
+            [ "$cmd" = apply ] && echo "egress: suspended (hive worker resume lifts it)"
+            exit 0
+        fi
+        [ -f "$ALLOW" ] || die "$ALLOW missing (hive worker egress <name> pushes it)"
+        resolve
+        load allow
+        if [ "$cmd" = apply ]; then echo "egress: default deny, ${#v4[@]} IPv4 and ${#v6[@]} IPv6 allowed entries"; fi
+        ;;
+    suspend)
+        touch "$MARKER"
+        v4=() v6=()
+        load suspend
+        echo "egress: suspended (only replies to inbound ssh leave this machine)"
+        ;;
+    resume)
+        rm -f "$MARKER"
+        exec "$0" apply
+        ;;
+    off)
+        rm -f "$MARKER"
+        nft delete table inet "$TABLE" 2>/dev/null || true
+        echo "egress: no filter"
+        ;;
+    status)
+        [ -e "$MARKER" ] && echo "egress: suspended"
+        nft list table inet "$TABLE" 2>/dev/null || echo "egress: no filter loaded"
+        ;;
+    *) die "usage: hive-egress apply|refresh|suspend|resume|off|status|print" ;;
+esac

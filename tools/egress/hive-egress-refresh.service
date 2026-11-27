@@ -1,0 +1,7 @@
+[Unit]
+Description=hive: re-resolve the egress allowlist
+ConditionPathExists=/etc/hive/egress-allow.txt
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hive-egress refresh

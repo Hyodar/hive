@@ -21,7 +21,9 @@ On the manager:
   allow <worker> | deny <worker>   answer a held worker (or block one)
   log [n]                       recent requests (default 30)
   show <id>                     one request with its stored output
-  approve <id> | reject <id> [why]
+  approve <id> [digest] | reject <id> [why]
+  reconcile <id> done|failed [note]   settle a request whose outcome is unknown, after checking GitHub
+  retry <id>                    send an unknown or failed request again (a new request, judged afresh)
   policy [edit | set-repo <owner/repo> <reads> <writes> | rm-repo <owner/repo>]
   ctl <args...>                 any other ghgatectl command
 USAGE
@@ -62,7 +64,9 @@ case "$SUB" in
     deny) [ $# -eq 1 ] || die "Usage: hive gate deny <worker>"; gate_ctl deny-client "$1" ;;
     log|history) gate_ctl history "${1:-30}" ;;
     show) [ $# -eq 1 ] || die "Usage: hive gate show <id>"; gate_ctl show "$1" ;;
-    approve) [ $# -eq 1 ] || die "Usage: hive gate approve <id>"; gate_ctl approve "$1" ;;
+    approve) [ $# -ge 1 ] && [ $# -le 2 ] || die "Usage: hive gate approve <id> [digest]"; gate_ctl approve "$@" ;;
+    reconcile) [ $# -ge 2 ] || die "Usage: hive gate reconcile <id> done|failed [note]"; gate_ctl reconcile "$@" ;;
+    retry) [ $# -eq 1 ] || die "Usage: hive gate retry <id>"; gate_ctl retry "$1" ;;
     reject) [ $# -ge 1 ] || die "Usage: hive gate reject <id> [why]"; gate_ctl deny "$@" ;;
     policy)
         if [ "${1:-}" = edit ]; then gate_ctl -t policy edit; else gate_ctl policy "$@"; fi ;;

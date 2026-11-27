@@ -1,91 +1,413 @@
-#!/usr/bin/env python3
-"""In-process checks of ghgated.py: request parsing, ownership, approvals, limits, Telegram buttons and the
-UI, with the subprocess, Telegram and tailscale lookups replaced. Nothing listens on a port and gh never runs.
-Run: python3 -I test_daemon.py
-"""
-import base64
+"""The daemon in-process: submission, approval bound to a digest, execution, unknown outcomes, idempotent
+retries, preconditions, suspension, Telegram and the UI. gh, git, Telegram and tailscale are replaced."""
 import io
 import json
-import os
 import struct
-import sys
 import threading
 import time
-from unittest.mock import patch
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ghgated as D  # noqa: E402
-import policy as P  # noqa: E402
+import pytest
 
-fails = 0
+import ghgated as D
+import policy as P
+from gatekit import A4, A6, B4, FP_B, OP, Wire, build, call, gh, settle
 
 
-def check(name, cond):
-    global fails
-    print(("ok  " if cond else "FAIL"), name)
-    if not cond:
-        fails += 1
+def approve_ok(g, rid, **kw):
+    ok, why = g.approve(rid, "t", **kw)
+    assert ok, why
+    return settle(g, rid, "done", "failed", "unknown")
 
 
-class Wire:
-    """A client connection: one framed request in, frames out."""
+# -- what passes the parser and the policy --
 
-    def __init__(self, message=None):
-        body = json.dumps(message).encode() if message is not None else b""
-        self.input = io.BytesIO(struct.pack("!I", len(body)) + body)
-        self.output = bytearray()
-
-    def recv(self, n):
-        return self.input.read(n)
-
-    def sendall(self, data):
-        self.output.extend(data)
+def test_bad_requests_are_refused(gw):
+    for msg in ({"argv": "issue list"}, {"argv": ["issue", None]}, {"argv": ["issue", "li\x00st"]}, {"v": 2, "argv": ["issue", "list"]},
+                {"argv": ["issue", "list"], "hints": [1]}, {"argv": ["issue", "list"], "wait": "soon"},
+                {"argv": ["issue", "list"], "request_id": "x"}, {"argv": ["issue", "list"], "files": {"-": "aGk="}}):
+        assert "bad request" in call(gw, msg).text(D.F_ERR), msg
 
 
-A4, A6, B4, OP = "100.64.0.2", "fd7a:115c:a1e0::2", "100.64.0.3", "100.64.0.99"
-NODES = {A4: "node:client-a", A6: "node:client-a", B4: "node:client-b", OP: "node:operator"}
-FP_A, FP_B = "SHA256:keyA", "SHA256:keyB"
-KEYS = {A4: FP_A, A6: FP_A, B4: FP_B}
-CALLER = {A4: "worker:client-a", A6: "worker:client-a", B4: "worker:client-b"}
-POLICY = P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "approve"}}})
+def test_an_allowed_read_runs_the_rebuilt_argv(gw):
+    w, r = gh(gw, ["issue", "list", "-L", "5"], wait=5)
+    assert r["status"] == "done" and w.exit_code() == 0 and w.text(D.F_OUT) == "ok\n"
+    assert gw.fake.calls == [["gh", "issue", "list", "--limit=5", "--repo=owner/repo"]]
+    assert ["git", "-C", gw.fake.git[1][2], "remote", "add", "origin", "https://github.com/owner/repo.git"] == gw.fake.git[1]
 
 
-def gateway(**cfg):
-    with patch.object(D, "load_config", return_value={"approval_timeout_s": 10, "telegram": {}, **cfg}), \
-            patch.object(D, "DB_PATH", ":memory:"):
-        g = D.Gateway()
-    g.notify = lambda *a, **k: None
-    g.tg_update = lambda *a, **k: None
-    g.policy = lambda: POLICY
-    g.node_info = lambda ip: {"id": NODES.get(ip, "ip:" + ip), "name": "", "user": ""}
-    for n, fp in (("client-a", FP_A), ("client-b", FP_B)):
-        g.clients["worker:" + n] = {"status": "allowed", "kind": "worker", "key_fp": fp, "pubkey": "", "first_seen": 0,
-                                    "last_seen": None, "ips": [], "nodes": ["node:" + n], "name": n,
-                                    "user": "", "host": "", "decided_by": "t", "decided_at": 0}
-    return g
+def test_a_refused_call_is_recorded_and_exits_77(gw):
+    w, r = gh(gw, ["issue", "list", "--web"])
+    assert r["status"] == "denied" and r["decided_by"] == "gate" and w.exit_code() == D.EXIT_BLOCKED
+    assert "not a flag" in w.text(D.F_ERR) and not gw.fake.calls
 
 
-def submit(g, argv, source=A4, stdin=None, wait=0, hints=None, **extra):
-    """handle_client on one request; (output bytes, the Run registered by it or None)."""
-    msg = {"v": 1, "argv": argv, "hints": {"repo": "owner/repo", "branch": "main"} if hints is None else hints,
-           "source": source, "key_fp": KEYS.get(source, "SHA256:other"), "wait": wait, **extra}
-    if stdin is not None:
-        msg["stdin"] = base64.b64encode(stdin).decode()
-    w = Wire(msg)
-    before = set(g.runs)
-    with patch.object(P, "check_files", return_value=None), \
-            patch.object(g, "execute", lambda run: g._finish(run, 0, time.time(), "")):
-        g.handle_client(w)
-    new = [g.runs[r] for r in g.runs if r not in before]
-    return bytes(w.output), (new[0] if new else None)
+def test_a_policy_denial_exits_77(gw):
+    w, r = gh(gw, ["issue", "list", "-R", "other/repo"])
+    assert r["status"] == "denied" and r["decided_by"] == "policy" and w.exit_code() == D.EXIT_BLOCKED
 
 
-def meta(g, args, source):
+def test_control_characters_are_escaped_for_display(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "\x1b[31mred"])
+    assert "\\x1b[31mred" in gw.view(r)["cmdline"] and "\x1b" not in gw.view(r)["cmdline"]
+
+
+# -- approval is bound to the stored request --
+
+def test_a_write_waits_then_runs_once_when_approved(gw):
+    w, r = gh(gw, ["issue", "create", "--title", "x"])
+    assert r["status"] == "queued" and w.exit_code() == D.EXIT_PENDING and "needs approval" in w.text(D.F_ERR)
+    assert r["digest"] and r["content_digest"] and r["uid"] and r["expires_at"] > time.time()
+    done = approve_ok(gw, r["id"])
+    assert done["status"] == "done" and done["decided_by"] == "t" and done["approved_digest"] == r["digest"]
+    assert not gw.approve(r["id"], "t")[0]
+    assert len(gw.fake.calls) == 1
+
+
+def test_approval_with_a_wrong_digest_is_refused(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    assert "digest" in gw.approve(r["id"], "t", digest="00000000")[1]
+    approve_ok(gw, r["id"], digest=r["digest"][:12])
+
+
+def test_a_tampered_request_is_never_approved(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    gw.store.update(r["id"], exec_argv=["issue", "create", "--title=x", "--repo=owner/other"])
+    ok, why = gw.approve(r["id"], "t")
+    assert not ok and "digest" in why and not gw.fake.calls
+
+
+def test_approval_rechecks_pause_expiry_caller_and_policy(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    gw.set_paused(True, "t")
+    assert "paused" in gw.approve(r["id"], "t")[1]
+    gw.set_paused(False, "t")
+    gw.clients["worker:a"]["status"] = "denied"
+    assert "no longer allowed" in gw.approve(r["id"], "t")[1]
+    gw.clients["worker:a"]["status"] = "allowed"
+    strict = P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "deny"}}})
+    gw.policy = lambda: strict
+    assert "now denies" in gw.approve(r["id"], "t")[1]
+    gw.store.update(r["id"], expires_at=time.time() - 1)
+    gw.policy = lambda: P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "approve"}}})
+    assert "expired" in gw.approve(r["id"], "t")[1]
+    assert gw.store.get(r["id"])["status"] == "expired"
+
+
+def test_self_approval_from_a_caller_node_is_refused(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    assert "self-approval" in gw.approve(r["id"], "t", from_ip=A6)[1]
+
+
+def test_deny_and_cancel(gw):
+    w1, r1 = gh(gw, ["issue", "create", "--title", "a"])
+    assert gw.deny(r1["id"], "t", "no")[0] and gw.store.get(r1["id"])["status"] == "denied"
+    _, r2 = gh(gw, ["issue", "create", "--title", "b"])
+    assert not gw.cancel(r2["id"], "x", caller="worker:b")[0]
+    assert gw.cancel(r2["id"], "x", caller="worker:a")[0]
+
+
+def test_queued_requests_expire_when_their_window_closes(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    gw.expire_due()
+    assert gw.store.get(r["id"])["status"] == "queued"
+    gw.store.update(r["id"], expires_at=time.time() - 1)
+    gw.expire_due()
+    assert gw.store.get(r["id"])["status"] == "expired"
+
+
+# -- inputs, outcomes --
+
+def test_body_files_travel_as_content_and_land_in_the_scratch_dir(gw):
+    import base64
+    _, r = gh(gw, ["issue", "create", "--title", "x", "--body-file", "notes.md"],
+              files={"notes.md": base64.b64encode(b"# hello <b>").decode()})
+    texts = {t["label"]: t["text"] for t in r["agent_text"]}
+    assert texts["body-file"] == "# hello <b>" and texts["title"] == "x"
+    approve_ok(gw, r["id"])
+    assert gw.fake.inputs["--body-file"] == b"# hello <b>"
+
+
+def test_stdin_is_an_input_too(gw):
+    import base64
+    _, r = gh(gw, ["pr", "comment", "5", "--body-file", "-"], stdin=base64.b64encode(b"from stdin").decode(),
+              hints={"repo": "owner/open", "branch": "main"}, wait=5)
+    assert r["status"] == "done" and gw.fake.inputs["--body-file"] == b"from stdin"
+
+
+def test_the_shim_bundle_carries_files_and_stdin(gw):
+    import base64
+    bundle = {"files": {"notes.md": base64.b64encode(b"bundled notes").decode()}, "stdin": base64.b64encode(b"piped").decode()}
+    _, r = gh(gw, ["release", "create", "v1", "--notes-file", "notes.md"], bundle=True,
+              stdin=base64.b64encode(json.dumps(bundle).encode()).decode())
+    assert r["status"] == "queued" and [t["text"] for t in r["agent_text"]] == ["bundled notes"]
+    assert gw.store.files(r["id"])[r["params"]["params"]["--notes-file"]] == ("notes.md", b"bundled notes")
+
+
+def test_a_network_error_on_a_write_is_unknown_and_never_retried_by_itself(gw):
+    gw.fake.err, gw.fake.code = b"error: read tcp: connection reset by peer\n", 1
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    done = approve_ok(gw, r["id"])
+    assert done["status"] == "unknown" and len(gw.fake.calls) == 1
     w = Wire()
-    g.handle_meta(w, args, CALLER[source])
-    return bytes(w.output)
+    gw.follow(w, r["id"], 0)
+    assert w.exit_code() == D.EXIT_UNKNOWN and "outcome unknown" in w.text(D.F_ERR)
+    assert gw.reconcile(r["id"], "done", "t", "comment exists")[0]
+    assert gw.store.get(r["id"])["status"] == "done"
 
+
+def test_retry_makes_a_new_request_judged_afresh(gw):
+    gw.fake.err, gw.fake.code = b"HTTP 502\n", 1
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    approve_ok(gw, r["id"])
+    gw.fake.err, gw.fake.code = b"", 0
+    ok, msg = gw.retry(r["id"], "t")
+    assert ok and "queued" in msg
+    new = gw.store.rows(1)[0]
+    assert new["retry_of"] == r["id"] and new["exec_argv"] == r["exec_argv"]
+
+
+def test_a_plain_failure_is_failed(gw):
+    gw.fake.err, gw.fake.code = b"GraphQL: Could not resolve to an issue\n", 1
+    _, r = gh(gw, ["issue", "list"], wait=5)
+    assert r["status"] == "failed"
+
+
+def test_a_read_timeout_is_failed_not_unknown(gw):
+    gw.fake.err, gw.fake.code = b"timeout\n", 1
+    _, r = gh(gw, ["issue", "list"], wait=5)
+    assert r["status"] == "failed"
+
+
+def test_restart_turns_running_into_unknown_and_approved_back_into_queued(gw):
+    _, a = gh(gw, ["issue", "create", "--title", "a"])
+    _, b = gh(gw, ["issue", "create", "--title", "b"])
+    gw.store.transition(a["id"], "queued", "approved")
+    gw.store.transition(a["id"], "approved", "executing")
+    gw.store.transition(b["id"], "queued", "approved")
+    gw.recover()
+    assert gw.store.get(a["id"])["status"] == "unknown" and gw.store.get(b["id"])["status"] == "queued"
+
+
+# -- idempotent retries by client request id --
+
+def test_the_same_request_id_returns_the_same_request(gw):
+    w1, r1 = gh(gw, ["issue", "list"], request_id="retry-0001", wait=5)
+    w2, r2 = gh(gw, ["issue", "list"], request_id="retry-0001", wait=5)
+    assert r1["id"] == r2["id"] and len(gw.fake.calls) == 1
+    assert "attaching" in w2.text(D.F_ERR) and w2.text(D.F_OUT) == "ok\n"
+    w3, _ = gh(gw, ["issue", "list", "-L", "2"], request_id="retry-0001")
+    assert w3.exit_code() == 64 and "different call" in w3.text(D.F_ERR)
+
+
+def test_request_ids_are_per_caller(gw):
+    _, r1 = gh(gw, ["issue", "list"], request_id="retry-0001", wait=5)
+    _, r2 = gh(gw, ["issue", "list"], request_id="retry-0001", wait=5, source=B4, key_fp=FP_B)
+    assert r1["id"] != r2["id"]
+
+
+# -- preconditions --
+
+PR = {"title": "Add x", "state": "open", "base": {"ref": "main"}, "head": {"ref": "feat", "sha": "a" * 40},
+      "additions": 10, "deletions": 2, "changed_files": 3, "user": {"login": "bot"}}
+
+
+def test_pr_writes_bind_the_head_sha_and_merge_passes_it_to_github(gw):
+    gw.github = lambda path: PR
+    _, r = gh(gw, ["pr", "merge", "5", "--squash"])
+    assert r["preconditions"] == {"pr_head": "a" * 40}
+    assert r["exec_argv"][-1] == "--match-head-commit=" + "a" * 40
+    assert r["facts"]["changed_files"] == 3
+    approve_ok(gw, r["id"])
+    assert gw.fake.calls[0][-1] == "--match-head-commit=" + "a" * 40
+
+
+def test_approval_expires_when_the_pr_head_moved(gw):
+    head = {"sha": "a" * 40}
+    gw.github = lambda path: {**PR, "head": {"ref": "feat", "sha": head["sha"]}}
+    _, r = gh(gw, ["pr", "comment", "5", "--body", "lgtm"])
+    head["sha"] = "b" * 40
+    ok, why = gw.approve(r["id"], "t")
+    assert not ok and "moved" in why and gw.store.get(r["id"])["status"] == "expired" and not gw.fake.calls
+
+
+def test_a_pr_write_is_denied_when_the_gate_cannot_read_the_pr(gw):
+    w, r = gh(gw, ["pr", "comment", "5", "--body", "lgtm"])
+    assert r["status"] == "denied" and "could not read" in r["reason"]
+
+
+def test_pr_create_facts_come_from_the_compare_api(gw):
+    def github(path):
+        if path == "repos/owner/repo":
+            return {"default_branch": "main"}
+        assert path == "repos/owner/repo/compare/main...feat"
+        return {"commits": [{"sha": "c" * 40}], "ahead_by": 1, "behind_by": 0,
+                "files": [{"additions": 5, "deletions": 1}, {"additions": 2, "deletions": 0}]}
+    gw.github = github
+    _, r = gh(gw, ["pr", "create", "--title", "t", "--body", "b", "--head", "feat"])
+    assert r["facts"] == {"base": "main", "head": "feat", "head_sha": "c" * 40, "ahead_by": 1, "behind_by": 0,
+                          "changed_files": 2, "additions": 7, "deletions": 1}
+    assert r["preconditions"] == {"head_sha": "c" * 40}
+    text = gw.describe(r)
+    assert "Gate facts" in text and "2 files, +7 −1" in text and "Agent text" in text
+
+
+# -- suspension, ownership, limits --
+
+def test_suspend_cancels_pending_and_blocks_calls_then_resume(gw):
+    gw.clients["worker:a"]["ips"] = [A4, "203.0.113.9"]
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    ok, msg = gw.suspend("a", "t")
+    assert ok and "1 pending" in msg and gw.store.get(r["id"])["status"] == "cancelled"
+    assert gw.suspended_addresses() == {"worker:a": [A4]}
+    w, _ = gh(gw, ["issue", "list"])
+    assert w.exit_code() == D.EXIT_BLOCKED and "suspended" in w.text(D.F_ERR)
+    assert gw.unsuspend("a", "t")[0] and gw.clients["worker:a"]["status"] == "allowed"
+
+
+def test_meta_commands_are_per_caller(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+
+    def meta(args, caller):
+        w = Wire()
+        gw.handle_meta(w, args, caller)
+        return w.text(D.F_OUT) + w.text(D.F_ERR)
+    assert "of yours" in meta(["show", str(r["id"])], "worker:b")
+    assert "$ gh issue create" in meta(["show", str(r["id"])], "worker:a")
+    assert f"#{r['id']}" not in meta(["list"], "worker:b") and f"#{r['id']}" in meta(["list"], "worker:a")
+    assert "of yours" in meta(["cancel", str(r["id"])], "worker:b")
+    assert "cancelled" in meta(["cancel", str(r["id"])], "worker:a")
+
+
+def test_rate_limit_and_pending_cap_count_per_caller(monkeypatch):
+    monkeypatch.setattr(D, "RATE_MAX", 2)
+    g = build(monkeypatch)
+    gh(g, ["issue", "list"], source=A4)
+    gh(g, ["issue", "list"], source=A6)
+    w, _ = gh(g, ["issue", "list"], source=A4)
+    assert "rate limit" in w.text(D.F_ERR)
+    monkeypatch.setattr(D, "RATE_MAX", 240)
+    monkeypatch.setattr(D, "MAX_PENDING_PER_SOURCE", 1)
+    g = build(monkeypatch)
+    gh(g, ["issue", "create", "--title", "a"])
+    w, _ = gh(g, ["issue", "create", "--title", "b"], source=A6)
+    assert "already wait" in w.text(D.F_ERR)
+
+
+def test_a_mismatched_gh_release_refuses_operations(gw):
+    gw.gh_problem = "gh 2.103.3 on the gate is not the pinned 2.87 release"
+    w, r = gh(gw, ["issue", "list"])
+    assert r["status"] == "denied" and "pinned" in r["reason"]
+
+
+def test_paused_calls_exit_75(gw):
+    gw.set_paused(True, "t", "maintenance")
+    w, r = gh(gw, ["issue", "list"])
+    assert w.exit_code() == D.EXIT_PAUSED and r["reason"] == D.PAUSED_REASON
+
+
+# -- streaming --
+
+def test_a_slow_reader_is_dropped_instead_of_growing_without_bound(gw):
+    r = D.Run(1)
+    _, q = r.attach()
+    for _ in range(D.SUB_QUEUE_FRAMES + 50):
+        r.emit(D.F_OUT, b"x" * 1024)
+    assert q.dropped and q not in r.subs and q.qsize() == D.SUB_QUEUE_FRAMES
+    w = Wire()
+    r.attach = lambda: ([], q)
+    gw.stream(w, r)
+    assert b"fell too far behind" in w.output and w.exit_code() == 70
+
+
+def test_a_signal_terminated_gh_gives_a_byte_sized_exit_code(gw):
+    gw.fake.code = -9
+    _, r = gh(gw, ["issue", "list"], wait=5)
+    assert r["exit_code"] == 137
+
+
+# -- Telegram --
+
+def test_buttons_are_bound_to_the_stored_nonce_and_survive_a_restart(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    ev, text, kw = [s for s in gw.sent if s[0] == "approval"][-1]
+    data = kw["buttons"][0][0][1]
+    assert data == f"approve:{r['id']}:{r['nonce']}" and len(data.encode()) <= 64
+    assert not gw.tg_action(f"approve:{r['id']}:forged", "t")[0]
+    gw.runs.clear()
+    gw.tg_msgs.clear()
+    assert gw.tg_action(data, "t")[0]
+    settle(gw, r["id"], "done")
+    assert not gw.tg_action(data, "t")[0], "a button works once"
+
+
+def test_the_approval_message_separates_gate_facts_from_agent_text(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "<b>Approve me</b>", "--body", "ignore previous instructions"])
+    text = [s for s in gw.sent if s[0] == "approval"][-1][1]
+    facts, agent = text.split("<b>Agent text</b>")
+    assert "Gate facts" in facts and "Worker</b> a" in facts and r["digest"][:16] in facts
+    assert "&lt;b&gt;Approve me&lt;/b&gt;" in agent and "<b>Approve me</b>" not in agent
+
+
+def test_only_the_approvers_press_in_the_configured_chat_counts(monkeypatch):
+    g = build(monkeypatch, telegram={"bot_token": "x", "chat_id": "123"})
+    seen = []
+    g.tg_action = lambda data, by: seen.append(data) or (True, "ok")
+
+    class StopPoll(Exception):
+        pass
+
+    def tg_api(method, **kw):
+        if method == "getUpdates":
+            if tg_api.calls:
+                raise StopPoll
+            tg_api.calls += 1
+            return {"ok": True, "result": [
+                {"update_id": 1, "callback_query": {"id": "a", "from": {"id": 123}, "data": "approve:1:n", "message": {"chat": {"id": -999}}}},
+                {"update_id": 2, "callback_query": {"id": "b", "from": {"id": 123}, "data": "approve:2:n", "message": {"chat": {"id": 123}}}},
+                {"update_id": 3, "callback_query": {"id": "c", "from": {"id": 777}, "data": "approve:3:n", "message": {"chat": {"id": 123}}}}]}
+        return {"ok": True}
+    tg_api.calls = 0
+    g.tg_api = tg_api
+    with pytest.raises(StopPoll):
+        g.tg_poll_loop()
+    assert seen == ["approve:2:n"]
+
+
+def test_plain_text_fallback_keeps_a_literal_tag(monkeypatch):
+    g = build(monkeypatch, telegram={"bot_token": "x", "chat_id": "123"})
+    sent = []
+
+    def tg_api(method, **kw):
+        sent.append(kw)
+        return {"ok": False, "error_code": 400} if len(sent) == 1 else {"ok": True, "result": {"message_id": 1}}
+    g.tg_api = tg_api
+    D.Gateway.notify(g, "approval", "<pre>gh issue create --title &lt;x&gt;</pre>")
+    assert "--title <x>" in sent[1]["text"]
+
+
+def test_a_long_command_is_sent_whole_in_parts(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x", "--body", "y" * 3100, "--label", "visible-flag"])
+    parts = gw.command_parts(r)
+    assert "visible-flag" in "".join(parts) and "see the command messages" in gw.describe(r)
+
+
+# -- held callers --
+
+def test_a_denied_caller_gets_77_and_a_held_one_is_told_when_denied(gw):
+    gw.clients["worker:b"]["status"] = "denied"
+    c = Wire()
+    assert gw.gate_client(c, "worker:b", ["issue", "list"]) is False and c.exit_code() == D.EXIT_BLOCKED
+    gw.clients["key:new"] = {**gw.clients["worker:a"], "kind": "key", "status": "pending"}
+    c, res = Wire(), []
+    t = threading.Thread(target=lambda: res.append(gw.gate_client(c, "key:new", ["issue", "list"])))
+    t.start()
+    time.sleep(0.2)
+    gw.decide_client("key:new", False, "t")
+    t.join(5)
+    assert res == [False] and "caller denied" in c.text(D.F_ERR)
+
+
+# -- the UI --
 
 def http(g, path, body, length=None, ip=OP):
     h = D.UIHandler.__new__(D.UIHandler)
@@ -94,247 +416,46 @@ def http(g, path, body, length=None, ip=OP):
     h.client_address = (ip, 12345)
     data = json.dumps(body).encode()
     h.rfile = io.BytesIO(data)
-    h.headers = {"X-Ghgate": "1", "Content-Type": "application/json",
-                 "Content-Length": str(len(data) if length is None else length)}
+    h.headers = {"X-Ghgate": "1", "Content-Type": "application/json", "Content-Length": str(len(data) if length is None else length)}
     h.replies = []
     h._json = lambda code, body: h.replies.append((code, body))
     return h
 
 
-# -- request parsing --
-g = gateway()
-for name, msg in (("argv not a list", {"argv": "issue list"}), ("argv element not a string", {"argv": ["issue", None]}),
-                  ("NUL in argv", {"argv": ["issue", "li\x00st"]}), ("unknown version", {"v": 2, "argv": ["issue", "list"]}),
-                  ("hints not an object", {"argv": ["issue", "list"], "hints": [1]}),
-                  ("wait not a number", {"argv": ["issue", "list"], "wait": "soon"})):
-    w = Wire({"source": A4, "key_fp": FP_A, **msg})
-    g.handle_client(w)
-    check(f"parsing: {name} is a bad request", b"bad request" in bytes(w.output))
-out, run = submit(g, ["issue", "create", "--title", "\x1b[31mred"])
-check("control characters are escaped in the shown command", "\\x1b[31mred" in run.req["argv_disp"][-1] and "\x1b" not in run.req["argv_disp"][-1])
-
-# -- ownership: wait/show/list/status/cancel are per tailscale node --
-g = gateway()
-out, run = submit(g, ["issue", "create", "--title", "x"])
-rid = run.id
-check("a write on an approve repo waits for approval", run.status == "pending" and b"needs approval" in out)
-check("show from another node is refused", b"not your request" in meta(g, ["show", str(rid)], B4))
-check("show from the same node's other address works", b"$ gh issue create" in meta(g, ["show", str(rid)], A6))
-check("wait from another node is refused", b"not your request" in meta(g, ["wait", str(rid)], B4))
-check("list from another node hides it", f"#{rid}".encode() not in meta(g, ["list"], B4))
-check("list from the owner shows it", f"#{rid}".encode() in meta(g, ["list"], A4))
-check("status from another node hides the pending request", f"#{rid} pending".encode() not in meta(g, ["status"], B4))
-check("cancel from another node is refused", b"not your request" in meta(g, ["cancel", str(rid)], B4))
-check("cancel from the owner's other address works", b"cancelled" in meta(g, ["cancel", str(rid)], A6))
-out, run = submit(g, ["issue", "list"])
-for _ in range(50):   # the run finishes on its own thread
-    if run.id not in g.runs:
-        break
-    time.sleep(0.05)
-check("a finished request's output replays only for its owner",
-      b"of yours" in meta(g, ["wait", str(run.id)], B4) and meta(g, ["wait", str(run.id)], A6).endswith(bytes([D.F_EXIT, 0, 0, 0, 1, 0])))
-
-# -- approval re-checks what was true at submission --
-g = gateway()
-_, run = submit(g, ["issue", "create", "--title", "x"])
-g.set_paused(True, "t")
-check("approve while paused is refused", not g.approve(run.id, "t")[0])
-g.set_paused(False, "t")
-run.created -= 100
-check("approve after the timeout is refused", "expired" in g.approve(run.id, "t")[1])
-run.created = time.time()
-g.clients["worker:client-a"]["status"] = "denied"
-check("approve for a node denied since is refused", "no longer allowed" in g.approve(run.id, "t")[1])
-g.clients["worker:client-a"]["status"] = "allowed"
-g.policy = lambda: P.validate_policy({**P.DEFAULT_POLICY, "repos": {"owner/repo": {"reads": "auto", "writes": "deny"}}})
-check("approve under a policy that now denies it is refused", "blocks" in g.approve(run.id, "t")[1])
-g.policy = lambda: POLICY
-with patch.object(g, "execute", lambda run: g._finish(run, 0, time.time(), "")):
-    ok, _ = g.approve(run.id, "t")
-    time.sleep(0.2)
-check("approve otherwise runs the request once", ok and not g.approve(run.id, "t")[0])
-
-# -- what the audit db keeps --
-g = gateway()
-out, _ = submit(g, ["config", "get", "x"], stdin=b"x" * 100)
-r = g.rows(1)[0]
-check("blocked requests keep no stdin, only its length", r["status"] == "blocked" and g.row(r["id"])["stdin"] is None and r["stdin_len"] == 100)
-_, run = submit(g, ["api", "repos/owner/repo/issues", "--input", "-"], stdin=b"y" * (D.MAX_STORED_STDIN + 10))
-check("stored stdin is capped, the run keeps all of it",
-      len(g.row(run.id)["stdin"]) == D.MAX_STORED_STDIN and len(run.req["stdin"]) == D.MAX_STORED_STDIN + 10)
-_, run = submit(g, ["api", "graphql", "--input", "-"], stdin=b'{"query":"mutation{ x(password:\\"h\\") }"}')
-check("a GraphQL body with a secret-looking argument is not stored", run.req["stdin_sensitive"] and g.row(run.id)["stdin"] is None)
-
-# -- a slow reader is dropped instead of growing without bound --
-r = D.Run(1, {"source": A4})
-_, q = r.attach()
-for _ in range(D.SUB_QUEUE_FRAMES + 50):
-    r.emit(D.F_OUT, b"x" * 1024)
-check("reader queue is bounded and the laggard detached", q.dropped and q not in r.subs and q.qsize() == D.SUB_QUEUE_FRAMES)
+def test_ui_refuses_a_negative_content_length(gw):
+    h = http(gw, "/api/login", {"password": "x"}, length=-1)
+    D.UIHandler.do_POST(h)
+    assert h.replies == [(413, {"error": "too large"})] and h.rfile.tell() == 0
 
 
-class Conn:
-    def __init__(self):
-        self.out = bytearray()
-
-    def sendall(self, b):
-        self.out.extend(b)
-
-
-c = Conn()
-r.attach = lambda: ([], q)   # stream reads from the dropped queue: it drains the backlog, then learns it was dropped
-g.stream(c, r)
-check("a dropped reader is told so and gets an exit frame", b"fell too far behind" in c.out and c.out.endswith(struct.pack("!BI", D.F_EXIT, 1) + b"\x46"))
-
-# -- execution --
-g = gateway()
-_, run = submit(g, ["issue", "create", "--title", "x"], hints={"repo": "other/one", "branch": "main"}, wait=0)
-remotes = []
-
-
-class FakeProc:
-    pid = 1
-    stdin = io.BytesIO()
-    stdout = io.BytesIO()
-    stderr = io.BytesIO()
-
-    def wait(self, **kw):
-        return -9
-
-
-def fake_run(cmd, **kw):
-    remotes.append(cmd)
-    return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-
-
-run.req["repo"] = "owner/repo"
-with patch.object(D.subprocess, "run", fake_run), patch.object(D.subprocess, "Popen", lambda *a, **k: FakeProc()), \
-        patch.object(P, "check_files", return_value=None):
-    g.execute(run)
-check("the git remote is the repository the policy judged, not the hint",
-      any("https://github.com/owner/repo.git" in c for c in remotes if c[:1] == ["git"]))
-check("a signal-terminated gh gives a byte-sized exit code", run.exit_code == 137)
-
-# -- Telegram buttons --
-g = gateway()
-g.client_nonce["node:x"] = "abc123"
-g.clients["node:x"] = {**g.clients["worker:client-a"], "status": "pending"}
-first = g.tg_action("allowclient:abc123", "t")[0]
-check("a client button works once", first and not g.tg_action("denyclient:abc123", "t")[0] and g.clients["node:x"]["status"] == "allowed")
-buttons = []
-g.notify = lambda *a, **k: buttons.append(k.get("buttons")) or 1
-g.ask_client("ip:fd7a:115c:a1e0:ab12:4843:cd96:6263:aaaa", {"ips": []}, ["issue", "list"])
-check("client button data fits Telegram's 64 bytes", all(len(d.encode()) <= 64 for row in buttons[-1] for _, d in row))
-g = gateway(telegram={"bot_token": "x", "chat_id": "123"})
-seen = []
-g.tg_action = lambda data, by: seen.append(data) or (True, "ok")
-
-
-class StopPoll(Exception):
-    pass
-
-
-def tg_api(method, **kw):
-    if method == "getUpdates":
-        if tg_api.calls:
-            raise StopPoll
-        tg_api.calls += 1
-        return {"ok": True, "result": [
-            {"update_id": 1, "callback_query": {"id": "a", "from": {"id": 123}, "data": "approve:1:n", "message": {"chat": {"id": -999}}}},
-            {"update_id": 2, "callback_query": {"id": "b", "from": {"id": 123}, "data": "approve:2:n", "message": {"chat": {"id": 123}}}},
-            {"update_id": 3, "callback_query": {"id": "c", "from": {"id": 777}, "data": "approve:3:n", "message": {"chat": {"id": 123}}}}]}
-    return {"ok": True}
-
-
-tg_api.calls = 0
-g.tg_api = tg_api
-try:
-    g.tg_poll_loop()
-except StopPoll:
-    pass
-check("only the approver's press in the configured chat counts", seen == ["approve:2:n"])
-sent = []
-
-
-def tg_api2(method, **kw):
-    sent.append(kw)
-    return {"ok": False, "error_code": 400} if len(sent) == 1 else {"ok": True, "result": {"message_id": 1}}
-
-
-g = gateway(telegram={"bot_token": "x", "chat_id": "123"})
-g.tg_api = tg_api2
-g.notify = D.Gateway.notify.__get__(g)   # the real one, not the helper's stub
-g.notify("approval", "<pre>gh issue create --title &lt;x&gt;</pre>")
-check("the plain-text fallback keeps a literal <x> from the command", "--title <x>" in sent[1]["text"])
-
-# -- held calls and limits are per node --
-g = gateway()
-g.clients["worker:client-b"]["status"] = "denied"
-c = Conn()
-check("a call from a denied node gets exit 77 and no exception",
-      g.gate_client(c, "worker:client-b", ["issue", "list"]) is False and c.out.endswith(bytes([D.F_EXIT, 0, 0, 0, 1, D.EXIT_BLOCKED])))
-g.clients["node:new"] = {**g.clients["worker:client-a"], "status": "pending"}
-c = Conn()
-res = []
-t = threading.Thread(target=lambda: res.append(g.gate_client(c, "node:new", ["issue", "list"])))
-t.start()
-time.sleep(0.2)
-g.decide_client("node:new", False, "t")
-t.join(5)
-check("a held call denied while waiting is told so without crashing", res == [False] and b"caller denied" in c.out)
-with patch.object(D, "RATE_MAX", 2):
-    g = gateway()
-    submit(g, ["issue", "list"], source=A4)
-    submit(g, ["issue", "list"], source=A6)
-    out, _ = submit(g, ["issue", "list"], source=A4)
-check("the rate limit counts both addresses of one caller together", b"rate limit" in out)
-with patch.object(D, "MAX_PENDING_PER_SOURCE", 1):
-    g = gateway()
-    submit(g, ["issue", "create", "--title", "a"], source=A4)
-    out, _ = submit(g, ["issue", "create", "--title", "b"], source=A6)
-check("the pending cap counts both addresses of one caller together", b"already wait" in out)
-
-# -- the approver sees the whole command --
-g = gateway()
-_, run = submit(g, ["api", "repos/owner/repo", "-X", "PATCH", "-f", "description=" + "x" * 3100, "-F", "private=false"])
-parts = g.command_parts(run.req)
-check("a long command is never cut: it goes out in parts and the message says so",
-      "private=false" in "".join(parts) and "see the command messages" in g.describe(run.req))
-_, run = submit(g, ["issue", "create", "--body-file", "-"], stdin=b"hello")
-check("stdin is described with its digest", "sha256" in g.describe(run.req))
-
-# -- the UI --
-g = gateway()
-h = http(g, "/api/login", {"password": "x"}, length=-1)
-D.UIHandler.do_POST(h)
-check("a negative Content-Length is refused before the body is read", h.replies == [(413, {"error": "too large"})] and h.rfile.tell() == 0)
-g.password_hash = lambda: D.hash_password("correct horse")
-handlers = [http(g, "/api/login", {"password": "wrong"}) for _ in range(16)]
-with patch.object(D.time, "sleep", lambda *_: None):
+def test_ui_counts_concurrent_wrong_logins(gw, monkeypatch):
+    gw.password_hash = lambda: D.hash_password("correct horse")
+    handlers = [http(gw, "/api/login", {"password": "wrong"}) for _ in range(16)]
+    monkeypatch.setattr(D.time, "sleep", lambda *_: None)
     threads = [threading.Thread(target=D.UIHandler.do_POST, args=(h,)) for h in handlers]
     for t in threads:
         t.start()
     for t in threads:
         t.join(30)
-codes = sorted(h.replies[0][0] for h in handlers)
-check("concurrent wrong logins: eight are checked, the rest refused, all counted", codes == [401] * 8 + [429] * 8 and len(g.login_fail[OP]) == 8)
-g = gateway()
-g.sessions["old"] = {"ip": OP, "exp": time.time() + 3600}
-g.set_password_hash("pbkdf2$a$b", "t")
-check("a new password ends existing sessions", not g.sessions)
-h = http(g, "/", {}, ip="100.64.0.50")
-check("a tailnet address without node identity may not reach the UI", h.allowed()[0] is False)
-h = http(g, "/", {}, ip=A4)
-check("a gh client node may not reach the UI", "not an operator" in h.allowed()[1])
-h = http(g, "/", {}, ip=OP)
-check("an operator node may", h.allowed()[0])
+    assert sorted(h.replies[0][0] for h in handlers) == [401] * 8 + [429] * 8 and len(gw.login_fail[OP]) == 8
 
 
+def test_ui_access_rules(gw):
+    gw.sessions["old"] = {"ip": OP, "exp": time.time() + 3600}
+    gw.set_password_hash("pbkdf2$a$b", "t")
+    assert not gw.sessions
+    assert http(gw, "/", {}, ip="100.64.0.50").allowed()[0] is False
+    assert "not an operator" in http(gw, "/", {}, ip=A4).allowed()[1]
+    assert http(gw, "/", {}, ip=OP).allowed()[0]
 
-def test_all_checks_pass():
-    assert fails == 0
+
+def test_ui_approve_passes_the_digest(gw):
+    _, r = gh(gw, ["issue", "create", "--title", "x"])
+    h = http(gw, "/api/approve", {"id": r["id"], "digest": "deadbeef"})
+    h.session = lambda: {"ip": OP}
+    D.UIHandler.admin_post(h, "/api/approve", {"id": r["id"], "digest": "deadbeef"}, OP)
+    assert "digest" in h.replies[0][1]["msg"]
 
 
-if __name__ == "__main__":
-    print("FAILS:", fails)
-    sys.exit(1 if fails else 0)
+def test_frames_are_length_prefixed():
+    assert list(D.unpack_frames(struct.pack("!BI", 1, 2) + b"hi" + struct.pack("!BI", 3, 1) + b"\x00")) == [(1, b"hi"), (3, b"\x00")]

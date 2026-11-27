@@ -12,7 +12,7 @@ passwd -l ghclient >/dev/null
 usermod -a -G ghclient ghgate
 
 install -d -m 755 /usr/local/lib/ghgate
-install -m 644 policy.py ghgated.py ui.html calls.html ui.css ui.js /usr/local/lib/ghgate/
+install -m 644 ops.py policy.py store.py ghgated.py ui.html calls.html ui.css ui.js /usr/local/lib/ghgate/
 install -m 755 ghgate_client.py ghgate_shell /usr/local/lib/ghgate/
 install -m 755 ghgatectl /usr/local/bin/ghgatectl
 # the relay account: root-owned empty home, login shell that only runs the relay
@@ -38,6 +38,7 @@ for f in /etc/ghgate/config.json /var/lib/ghgate/policy.json /var/lib/ghgate/gh/
 done
 
 install -m 644 ghgate.service /etc/systemd/system/ghgate.service
+install -m 644 ghgate-suspend.path ghgate-suspend.service /etc/systemd/system/
 install -m 644 sshd-ghgate.conf /etc/ssh/sshd_config.d/10-ghgate.conf
 install -d -m 755 /etc/systemd/journald.conf.d
 install -m 644 etc/journald-ghgate.conf /etc/systemd/journald.conf.d/ghgate.conf
@@ -47,6 +48,7 @@ sysctl -q --system >/dev/null
 sshd -t
 systemctl daemon-reload
 systemctl enable --now ghgate >/dev/null
+systemctl enable --now ghgate-suspend.path >/dev/null
 systemctl restart ghgate
 systemctl reload ssh
 systemctl restart systemd-journald

@@ -105,6 +105,64 @@ REMOTE
     echo "Allow it once with: hive gate allow $name (or from Telegram when its first gh call arrives)"
 }
 
+# Push the manager's egress allowlist to a worker and load the default-deny filter.
+egress_push() {
+    local target="$1"; shift
+    local allow="$HIVE_DIR/egress-allow.txt"
+    if [ ! -f "$allow" ]; then
+        cp "$TOOLS/egress/egress-allow.default" "$allow"
+        ok "Created $allow from the default allowlist"
+    fi
+    ssh "$@" "$target" "sudo install -d -m 755 /etc/hive && sudo install -m 644 /dev/stdin /etc/hive/egress-allow.txt" < "$allow"
+    ssh "$@" "$target" "sudo hive-egress apply"
+}
+
+# ---- hive worker egress ----
+worker_egress() {
+    local name="${1:-}" action="${2:-apply}"
+    [ -n "$name" ] || die "Usage: hive worker egress <name> [apply|status|off]"
+    ensure_workers_file
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    worker_ssh_opts "$name"
+    case "$action" in
+        apply) egress_push "$(worker_host "$name")" "${WORKER_SSH_OPTS[@]}" ;;
+        status|off) worker_ssh "$name" "sudo hive-egress $action" ;;
+        *) die "Usage: hive worker egress <name> [apply|status|off]" ;;
+    esac
+}
+
+set_state() {
+    local tmp
+    tmp=$(mktemp "$WORKERS_FILE.XXXXXX")
+    jq --arg n "$1" --arg s "$2" '.workers[$n].state = $s' "$WORKERS_FILE" > "$tmp" && mv "$tmp" "$WORKERS_FILE"
+}
+
+# ---- hive worker suspend / resume ----
+# The gate side is the one that holds: the caller is suspended, its pending requests are voided and its
+# tailnet addresses are dropped by the gate's firewall. The worker's own egress filter is cut as well,
+# best effort, since an agent with root on the worker can undo anything done there.
+worker_suspend() {
+    local name="${1:-}"
+    [ -n "$name" ] || die "Usage: hive worker suspend <name>"
+    ensure_workers_file
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    gate_ctl suspend "$name"
+    worker_ssh "$name" "sudo hive-egress suspend" || warn "Could not cut egress on '$name' (unreachable?); the gate side holds"
+    set_state "$name" suspended
+    ok "Worker '$name' suspended"
+}
+
+worker_resume() {
+    local name="${1:-}"
+    [ -n "$name" ] || die "Usage: hive worker resume <name>"
+    ensure_workers_file
+    jq -e --arg n "$name" '.workers[$n]' "$WORKERS_FILE" >/dev/null || die "Worker '$name' not found"
+    gate_ctl resume "$name"
+    worker_ssh "$name" "sudo hive-egress resume" || warn "Could not restore egress on '$name'"
+    set_state "$name" active
+    ok "Worker '$name' resumed"
+}
+
 # ---- hive worker enroll ----
 worker_enroll() {
     local name="${1:-}"
@@ -185,13 +243,14 @@ USAGE
 
 # ---- hive worker setup ----
 worker_setup() {
-    local host="" name="" password="" ts_key="" desktop=false ssh_key=""
+    local host="" name="" password="" ts_key="" desktop=false ssh_key="" egress=true
     while [ $# -gt 0 ]; do
         case "$1" in
             --name) name="${2:?}"; shift 2 ;;
             --password) password="${2:?}"; shift 2 ;;
             --tailscale-key) ts_key="${2:?}"; shift 2 ;;
             --desktop) desktop=true; shift ;;
+            --no-egress) egress=false; shift ;;
             --ssh-key) ssh_key="${2:?}"; shift 2 ;;
             --help|-h)
                 cat <<USAGE
@@ -205,10 +264,12 @@ Set up a remote machine as a hive worker via SSH.
   --tailscale-key   Tailscale auth key for non-interactive setup
   --desktop         Also install Cinnamon, NoMachine and VSCode (default: CLI only)
   --ssh-key         SSH key to use for accessing this machine (stored in metadata)
+  --no-egress       Leave outbound traffic unfiltered (default: deny all but the allowlist)
 
 Steps: install git, send this repo as a git bundle, run the worker installation
 (tools, gh shim pointed at the gate, caller key), enroll the caller key with the
-gate (held until 'hive gate allow <name>'), register the worker, and open an ssh
+gate (held until 'hive gate allow <name>'), load the egress allowlist from
+~/.hive/egress-allow.txt, register the worker, and open an ssh
 session for 'tailscale up' unless --tailscale-key was given.
 USAGE
                 exit 0 ;;
@@ -242,11 +303,11 @@ USAGE
     [ -f "$HIVE_DIR/.source_repo" ] && repo_dir=$(cat "$HIVE_DIR/.source_repo")
     [ -n "$repo_dir" ] && [ -d "$repo_dir/.git" ] || die "Cannot find the hive repo. Run 'hive init' first."
 
-    echo -e "${BLUE}[1/6]${NC} Installing git on remote..."
+    echo -e "${BLUE}[1/7]${NC} Installing git on remote..."
     ssh "${ssh_opts[@]}" "$host" "apt-get update -qq && apt-get install -y -qq git" >/dev/null 2>&1 \
         || warn "Could not install git (may need sudo or already installed)"
 
-    echo -e "${BLUE}[2/6]${NC} Sending the hive repo..."
+    echo -e "${BLUE}[2/7]${NC} Sending the hive repo..."
     local bundle
     bundle=$(mktemp /tmp/hive-XXXXXX.bundle)
     # shellcheck disable=SC2064
@@ -255,7 +316,7 @@ USAGE
     scp "${ssh_opts[@]}" -q "$bundle" "$host:/tmp/hive.bundle"
     ssh "${ssh_opts[@]}" "$host" "rm -rf ~/hive && git clone -q /tmp/hive.bundle ~/hive && rm -f /tmp/hive.bundle"
 
-    echo -e "${BLUE}[3/6]${NC} Running worker installation..."
+    echo -e "${BLUE}[3/7]${NC} Running worker installation..."
     local args=(--name "$name")
     [ -n "$password" ] && args+=(--password "$password")
     [ -n "$ts_key" ] && args+=(--tailscale-key "$ts_key")
@@ -263,17 +324,22 @@ USAGE
     # shellcheck disable=SC2029
     ssh "${ssh_opts[@]}" -t "$host" "cd ~/hive && sudo bash tools/hive/install-worker.sh $(printf '%q ' "${args[@]}")"
 
-    echo -e "${BLUE}[4/6]${NC} Enrolling with the gate..."
+    echo -e "${BLUE}[4/7]${NC} Enrolling with the gate..."
     enroll_worker "$name" "$host" "${ssh_opts[@]}"
 
-    echo -e "${BLUE}[5/6]${NC} Registering worker..."
+    if [ "$egress" = true ]; then
+        echo -e "${BLUE}[5/7]${NC} Loading the egress filter..."
+        egress_push "$host" "${ssh_opts[@]}" || warn "Egress filter not loaded; run 'hive worker egress $name' later"
+    fi
+
+    echo -e "${BLUE}[6/7]${NC} Registering worker..."
     if [ -n "$ssh_key" ]; then
         worker_add "$name" --host "worker@$name" --ssh-key "$ssh_key"
     else
         worker_add "$name" --host "worker@$name"
     fi
 
-    echo -e "${BLUE}[6/6]${NC} Worker '$name' is ready"
+    echo -e "${BLUE}[7/7]${NC} Worker '$name' is ready"
     if [ -n "$ts_key" ]; then
         echo "Connect with: hive worker ssh $name"
     else
@@ -293,6 +359,8 @@ Usage: hive worker <command>
   ls                                      list registered workers
   rm <name>                               revoke the worker on the gate and remove it
   enroll <name>                           (re)enroll the worker's caller key with the gate
+  egress <name> [apply|status|off]        push ~/.hive/egress-allow.txt and load the default-deny filter
+  suspend <name> | resume <name>          contain a worker (gate access, pending requests, egress) or undo it
   set quick-ssh --name <n> true|false     set up or remove passwordless ssh
   ssh <name>                              ssh into a worker
 USAGE
@@ -306,6 +374,9 @@ case "$SUBCMD" in
     ls|list) worker_ls ;;
     rm|remove) worker_rm "$@" ;;
     enroll) worker_enroll "$@" ;;
+    egress) worker_egress "$@" ;;
+    suspend) worker_suspend "$@" ;;
+    resume) worker_resume "$@" ;;
     set)
         SET_SUBCMD="${1:-}"
         shift || true

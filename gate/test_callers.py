@@ -17,7 +17,7 @@ def allow(g, cid):
 def test_relay_without_a_key_fingerprint_is_refused(gw):
     w = call(gw, {"argv": ["issue", "list"]}, key_fp=None)
     assert w.exit_code() == D.EXIT_BLOCKED and "which key" in w.text(D.F_ERR)
-    assert not gw.clients
+    assert set(gw.clients) == {"worker:a", "worker:b"}
 
 
 def test_unknown_key_is_recorded_as_pending_and_held(gw):

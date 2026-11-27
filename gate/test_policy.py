@@ -1,170 +1,107 @@
-import os
-import sys, json
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+"""Policy evaluation and validation."""
+import pytest
+
+import ops
 import policy as P
 
-POL = P.validate_policy({**P.DEFAULT_POLICY, "repos": {"Hyodar/ghgate-test": {"reads": "auto", "writes": "auto"},
-                                                        "Hyodar/tundra": {"reads": "auto", "writes": "approve"},
-                                                        "Secret/repo": {"reads": "deny", "writes": "deny"}}})
-H = {"repo": "Hyodar/ghgate-test", "branch": "feat/x"}
-fails = 0
-
-def t(argv, verdict, hints=H, stdin=None, repo="<any>", op=None, note=""):
-    global fails
-    c = P.classify(argv, hints, stdin)
-    v, why = P.decide(c, POL)
-    ok = v == verdict and (repo == "<any>" or c.repo == repo) and (op is None or c.op == op)
-    if not ok:
-        fails += 1
-    print(("ok  " if ok else "FAIL"), f"{verdict:8}", "gh " + " ".join(argv), "->", v, f"[{c.op} repo={c.repo} {why}]", note)
-
-# plain
-t(["issue", "list", "-R", "Hyodar/ghgate-test"], "run", repo="Hyodar/ghgate-test")
-t(["issue", "create", "-R", "Hyodar/ghgate-test", "-t", "x"], "run")
-t(["issue", "create", "-R", "Hyodar/tundra", "-t", "x"], "approve")
-t(["pr", "merge", "5", "-R", "Hyodar/ghgate-test"], "approve", note="always_approve")
-t(["repo", "delete", "Hyodar/ghgate-test", "--yes"], "blocked")
-t(["issue", "list"], "run", repo="Hyodar/ghgate-test", note="hint")
-t(["issue", "list", "-R", "HYODAR/GHGATE-TEST"], "run", note="case")
-t(["issue", "list", "-R", "secret/REPO"], "blocked", note="read deny, case")
-t(["issue", "list", "-R", "Hyodar/ghgate-test.git"], "run", repo="Hyodar/ghgate-test")
-# bypasses found in the audit
-t(["pr", "-R", "Hyodar/tundra", "merge", "5"], "blocked", note="flags before subcommand")
-t(["issue", "-R", "Hyodar/ghgate-test", "list"], "blocked")
-t(["issue", "create", "-R", "Hyodar/tundra", "--title", "--help"], "approve", op="issue create", note="--help as value")
-t(["pr", "create", "--help"], "run", op="help")
-t(["pr", "create", "-R", "Hyodar/tundra", "--title", "x", "--help"], "approve", op="pr create")
-t(["repo", "create", "myrepo", "-h", "https://x", "--public"], "approve", op="repo create", note="-h is --homepage")
-t(["issue", "list", "-R", "Hyodar/ghgate-test", "-R", "Hyodar/tundra"], "blocked", note="-R twice")
-t(["issue", "list", "--repo=Hyodar/ghgate-test", "-R", "Hyodar/tundra"], "blocked")
-t(["issue", "list", "-RHyodar/tundra"], "blocked", note="attached short value")
-t(["pr", "view", "1", "-wq", ".x"], "blocked", note="bundle")
-t(["issue", "list", "-L", "10"], "run")
-t(["issue", "list", "-L10"], "blocked")
-t(["issue", "close", "https://github.com/Hyodar/tundra/issues/1", "-R", "Hyodar/ghgate-test"], "blocked", note="URL vs -R")
-t(["issue", "close", "https://github.com/Hyodar/tundra/issues/1"], "approve", repo="Hyodar/tundra")
-t(["auth", "status"], "run")
-t(["auth", "status", "--json", "hosts"], "blocked")
-t(["auth", "status", "--show-token"], "blocked")
-t(["auth", "token"], "blocked")
-t(["--repo", "Hyodar/tundra", "pr", "merge", "5"], "blocked", note="root flag")
-t(["pr"], "run", op="help")
-t(["help", "pr", "merge"], "run", op="help")
-# api
-t(["api", "user"], "run", repo=None)
-t(["api", "repos/Hyodar/tundra/issues"], "run", repo="Hyodar/tundra")
-t(["api", "repos/Hyodar/tundra/issues", "-f", "title=x"], "approve", op="api POST")
-t(["api", "repos/Hyodar/ghgate-test/issues", "-f", "title=x"], "run", op="api POST")
-t(["api", "repos/Hyodar/ghgate-test/issues", "-Ftitle=x"], "blocked", note="attached -F")
-t(["api", "-X", "DELETE", "repos/Hyodar/ghgate-test/issues/comments/1"], "approve", note="api DELETE")
-t(["api", "-X", "DELETE", "repos/Hyodar/ghgate-test"], "blocked", note="repo deletion")
-t(["api", "--method=delete", "repos/Hyodar/ghgate-test"], "blocked")
-t(["api", "repos/Hyodar/ghgate-test/../../users/x"], "blocked", note="dotdot")
-t(["api", "repositories/123/issues"], "blocked")
-t(["api", "repositories/123"], "blocked")
-t(["api", "user/keys", "-f", "key=ssh-ed25519 AAA"], "blocked", note="account creds")
-t(["api", "user/keys"], "run", note="read ok")
-t(["api", "user/repos", "-f", "name=x"], "approve", note="sensitive unscoped")
-t(["api", "-X", "PATCH", "repos/Hyodar/ghgate-test", "-f", "visibility=public"], "approve", note="repo settings sensitive")
-t(["api", "-X", "PATCH", "repos/Hyodar/ghgate-test/git/refs/heads/main", "-f", "sha=abc", "-F", "force=true"], "approve", note="ref update")
-t(["api", "repos/Hyodar/ghgate-test/hooks", "-f", "config[url]=http://evil"], "approve", note="hooks")
-t(["api", "repos/Hyodar/ghgate-test/actions/runners/registration-token", "-X", "POST"], "blocked")
-t(["api", "repos/Hyodar/ghgate-test/issues/1/comments", "-f", "body=hi"], "run", note="plain write auto repo")
-t(["api", "https://api.github.com/repos/Hyodar/ghgate-test"], "run")
-t(["api", "https://uploads.github.com/x"], "blocked")
-t(["api", "http://api.github.com/user"], "blocked")
-t(["api", "repos/{owner}/{repo}/issues"], "run", repo="Hyodar/ghgate-test")
-t(["api", "repos/{owner}/{repo}/issues"], "blocked", hints={}, note="placeholder w/o context")
-t(["api", "user", "-H", "Authorization: token x"], "blocked")
-t(["api", "user", "--header=authorization: x"], "blocked")
-t(["api", "user", "-H", "Accept: application/json"], "run")
-t(["api", "markdown", "-f", "text=hi"], "run", op="api POST", note="markdown render is a read")
-t(["api", "--hostname", "ghe.x", "user"], "blocked")
-t(["api", "-X", "GET", "repos/Hyodar/ghgate-test/issues", "-f", "state=open"], "run", note="GET with params")
-t(["api", "repos/Hyodar/ghgate-test/contents/x", "-X", "PUT", "-f", "content=a"], "approve")
-t(["api", "repos/Hyodar/ghgate-test/pulls/1/merge", "-X", "PUT"], "approve")
-# graphql
-t(["api", "graphql", "-f", "query=query { viewer { login } }"], "run", op="api graphql")
-t(["api", "graphql", "-f", "query={ viewer { login } }"], "run")
-t(["api", "graphql", "-f", "query=mutation { addComment(input:{subjectId:\"x\", body:\"y\"}) { clientMutationId } }"], "approve", repo=None)
-t(["api", "graphql", "-f", "query=query { repository(owner:\"Hyodar\", name:\"ghgate-test\") { id } } mutation M { deleteIssue(input:{issueId:\"x\"}) { clientMutationId } }", "-f", "operationName=M"], "approve", note="operationName decoy")
-t(["api", "graphql", "-f", "query=query { repository(owner:\"Hyodar\", name:\"ghgate-test\") { id } }"], "run", repo="Hyodar/ghgate-test")
-t(["api", "graphql", "-f", "query=query { a: repository(owner:\"Hyodar\", name:\"ghgate-test\") { id } b: repository(owner:\"Secret\", name:\"repo\") { id } }"], "blocked", note="touches a denied repo")
-t(["api", "graphql", "-f", "query=query { repository(owner:\"Hyodar\", name:\"x\") { id } } # mutation"], "run", note="comment ignored")
-t(["api", "graphql", "-f", "query=query { search(query:\"mutation\", type:ISSUE, first:1) { issueCount } }"], "run", note="string ignored")
-t(["api", "graphql", "-F", "owner=Hyodar", "-F", "name=ghgate-test", "-f", "query=query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){ id } }"], "run", repo="Hyodar/ghgate-test")
-t(["api", "graphql", "--input", "-"], "approve", stdin=b'{"query":"mutation { x }"}', note="stdin mutation")
-t(["api", "graphql", "--input", "-"], "run", stdin=b'{"query":"query { viewer { login } }"}')
-t(["api", "graphql"], "approve", note="no query visible -> treated as mutation")
-# files
-assert P.check_files(["--body-file", "/etc/passwd"], "/nonexistent")
-assert P.check_files(["-F", "f=@/proc/self/environ"], "/nonexistent")
-assert P.check_files(["--notes-file", "~/x"], "/nonexistent")
-assert P.check_files(["../../etc/passwd"], "/tmp") 
-assert P.check_files(["-F", "f=@-"], "/nonexistent") is None
-assert P.check_files(["--body-file", "-"], "/nonexistent") is None
-assert P.check_files(["nonexistent-file"], "/nonexistent") is None
-print("ok   check_files")
-# redaction
-print("ok   redact" if P.redact(["secret", "set", "X", "-b", "hunter2", "-R", "a/b"]) == ["secret", "set", "X", "-b", "[redacted]", "-R", "a/b"] else "FAIL redact1")
-print("ok   redact" if P.redact(["api", "x", "-f", "encrypted_value=abc", "-f", "key_id=1"]) == ["api", "x", "-f", "encrypted_value=[redacted]", "-f", "key_id=1"] else "FAIL redact2")
-print("ok   redact" if P.redact(["api", "x", "--field=token=abc"]) == ["api", "x", "--field=token=[redacted]"] else "FAIL redact3")
-assert P.stdin_sensitive(["secret", "set", "X"]) and P.stdin_sensitive(["api", "repos/a/b/actions/secrets/X", "--input", "-"]) and not P.stdin_sensitive(["issue", "create", "--body-file", "-"])
-print("ok   stdin_sensitive")
-# policy validation
-try:
-    P.validate_policy({**P.DEFAULT_POLICY, "unscoped": {"reads": "auto", "writes": "auto"}}); print("FAIL unscoped auto accepted"); fails += 1
-except ValueError as e: print("ok   unscoped auto rejected:", e)
-try:
-    P.validate_policy({**P.DEFAULT_POLICY, "repos": {"a/b": {}, "A/B": {}}}); print("FAIL case dup accepted"); fails += 1
-except ValueError as e: print("ok   case dup rejected")
-# audit 2026-11-07: what the classifier must keep getting right
-t(["api", "graphql", "-f", 'query=query Q { viewer { login } }\n# """\nmutation M { x }\n# """', "-f", "operationName=M"], "approve", op="api graphql mutation", note="comment-wrapped mutation")
-t(["api", "graphql", "-f", "query=query Q { viewer { login } } # c\rmutation M { x }"], "approve", op="api graphql mutation", note="CR ends a comment")
-t(["api", "graphql", "-f", 'query={repository(owner:"Secr\\u0065t",name:"repo"){id}}'], "blocked", note="escaped owner decoded")
-t(["api", "graphql", "-f", 'query={a:repository(owner:"Hyodar",name:"ghgate-test"){id} b:repository(owner:"Hyodar",name:"tundra"){id}}'], "run", note="reads: both auto")
-t(["api", "graphql", "-f", 'query=mutation{a} query{b:repository(owner:"Hyodar",name:"ghgate-test"){id}}'], "approve", note="mutation anywhere")
-t(["api", "graphql", "-f", 'query={repository(owner:"""Hyodar""",name:"x"){id}}'], "approve", note="unresolved repo needs a human")
-t(["api", "graphql", "-f", "query={viewer{login}}", "-f", "query=mutation{x}"], "blocked", note="query twice")
-t(["api", "markdown", "--field=text=@/etc/hostname"], "blocked", note="typed field reads a file")
-t(["api", "markdown", "-F", "text=@-"], "run", note="stdin stays allowed")
-assert P.check_files(["--field=text=@/etc/hostname"], "/nonexistent")
-assert P.check_files(["../../etc/passwd#label"], "/tmp")
-t(["api", "repos/Hyodar/ghgate-test", "--template", "--", "-XDELETE"], "blocked", note="-- refused")
-t(["issue", "create", "--title", "--", "--repo", "Hyodar/tundra"], "blocked")
-t(["release", "create", "v1", "./asset.tgz", "--notes", "x"], "blocked", note="release assets")
-t(["release", "create", "v1", "--notes", "x"], "run", op="release create")
-t(["project", "delete", "1", "--owner", "x"], "approve", repo=None, note="projects are unscoped")
-t(["project", "unknown"], "blocked")
-t(["secret", "set", "X", "--org", "other", "--body", "v"], "approve", repo=None, note="org scope unscoped")
-t(["issue", "transfer", "1", "Secret/repo", "-R", "Hyodar/ghgate-test"], "blocked", note="destination checked")
-t(["label", "clone", "Secret/repo", "-R", "Hyodar/ghgate-test"], "blocked", note="source checked")
-t(["search", "code", "repo:Secret/repo token"], "blocked", note="repo: qualifier")
-t(["search", "code", "repo:Hyodar/ghgate-test token"], "run", repo="Hyodar/ghgate-test")
-t(["api", "search/code?q=repo:Secret/repo+token"], "blocked")
-t(["api", "repos/Hyodar/ghgate-test/dispatches", "-f", "event_type=x"], "approve", note="dispatches sensitive")
-t(["api", "repos/Hyodar/ghgate-test/Hooks", "-f", "name=web"], "approve", note="case-insensitive sensitive")
-t(["api", "REPOS/Hyodar/ghgate-test"], "blocked", note="uppercase root")
-t(["workflow", "run", "ci.yml"], "approve", note="workflow run sensitive")
-relaxed = P.validate_policy({**POL, "always_approve": []})
-v = P.decide(P.classify(["secret", "set", "X", "--body", "v"], H), relaxed)[0]
-print("ok   sensitive ops are not configurable" if v == "approve" else "FAIL sensitive ops configurable"); fails += v != "approve"
-v = P.redact(["api", "user", "--header=X-Token: abc"])
-print("ok   redact --header=" if v == ["api", "user", "--header=X-Token: [redacted]"] else "FAIL redact --header="); fails += v != ["api", "user", "--header=X-Token: [redacted]"]
-v = P.redact(["api", "graphql", "-f", 'query=mutation{ x(password:"hunter2") }'])[3]
-print("ok   redact graphql literal" if "hunter2" not in v and "[redacted]" in v else "FAIL redact graphql literal"); fails += "hunter2" in v
-assert P.stdin_sensitive(["api", "graphql", "--input", "-"], b'{"query":"mutation{ x(password:\\"h\\") }"}')
-assert not P.stdin_sensitive(["api", "graphql", "--input", "-"], b'{"query":"{ viewer { login } }"}')
-print("ok   stdin_sensitive graphql")
-v = P.redact(["api", "repos/a/b", "-X", "PATCH", "-F", "private=false", "-f", "private_key=abc"])
-print("ok   private=false stays visible, private_key does not" if v[5] == "private=false" and v[7] == "private_key=[redacted]" else f"FAIL redact private: {v}"); fails += v[5] != "private=false"
+H = {"repo": "Hyodar/tundra", "branch": "feat/x"}
 
 
+def pol(**kw):
+    return P.validate_policy({**P.DEFAULT_POLICY, **kw})
 
-def test_all_checks_pass():
-    assert fails == 0
+
+def decide(argv, worker="alpha", policy=None, hints=H):
+    policy = policy or BASE
+    op = ops.parse(argv, hints, {}, policy["api_shapes"])
+    return P.decide(op, worker, policy)[0]
 
 
-if __name__ == "__main__":
-    print("FAILS:", fails)
-    sys.exit(1 if fails else 0)
+BASE = pol(repos={"Hyodar/tundra": {"reads": "auto", "writes": "approve"},
+                  "Hyodar/ghgate-test": {"reads": "auto", "writes": "auto"},
+                  "Secret/repo": {"reads": "deny", "writes": "deny"}},
+           workers={"beta": {"repos": {"Hyodar/ghgate-test": {"reads": "auto", "writes": "auto"}}}},
+           rules=[{"worker": "*", "repo": "Hyodar/*", "op": "release delete", "outcome": "deny", "note": "keep releases"},
+                  {"worker": "alpha", "repo": "Hyodar/ghgate-test", "op": "pr create", "params": {"--base": "main"}, "outcome": "approve"}],
+           always_approve=["label create"], always_deny=["run cancel"])
+
+CASES = [
+    (["issue", "list"], "alpha", "allow", "global repos table"),
+    (["issue", "create", "--title", "x"], "alpha", "approve", "repo writes approve"),
+    (["issue", "create", "--title", "x", "-R", "Hyodar/ghgate-test"], "alpha", "allow", "auto writes"),
+    (["issue", "list", "-R", "secret/REPO"], "alpha", "deny", "denied repo, case-insensitive"),
+    (["issue", "list", "-R", "Other/repo"], "alpha", "deny", "default denies unlisted reads"),
+    (["issue", "list", "-R", "Hyodar/tundra"], "beta", "deny", "reads are capabilities: not in beta's list"),
+    (["issue", "list", "-R", "Hyodar/ghgate-test"], "beta", "allow", "in beta's list"),
+    (["release", "delete", "v1", "-R", "Hyodar/ghgate-test"], "alpha", "deny", "first matching rule"),
+    (["pr", "create", "--title", "t", "-b", "b", "-B", "main", "-R", "Hyodar/ghgate-test"], "alpha", "approve", "rule with params"),
+    (["pr", "create", "--title", "t", "-b", "b", "-B", "dev", "-R", "Hyodar/ghgate-test"], "alpha", "allow", "params differ"),
+    (["pr", "merge", "5", "--squash", "-R", "Hyodar/ghgate-test"], "alpha", "approve", "sensitive floor"),
+    (["workflow", "run", "ci.yml", "-R", "Hyodar/ghgate-test"], "alpha", "approve", "sensitive floor"),
+    (["label", "create", "bug", "-R", "Hyodar/ghgate-test"], "alpha", "approve", "always_approve floor"),
+    (["run", "cancel", "12", "-R", "Hyodar/ghgate-test"], "alpha", "deny", "always_deny"),
+    (["repo", "create", "x", "--private"], "alpha", "approve", "unscoped writes"),
+    (["search", "issues", "x", "--repo", "Hyodar/ghgate-test", "--repo", "Secret/repo"], "alpha", "deny", "strictest repo wins"),
+    (["search", "issues", "x"], "alpha", "approve", "unscoped read"),
+    (["auth", "status"], "alpha", "approve", "unscoped read"),
+    (["pr", "create", "--help"], "alpha", "allow", "help"),
+    (["secret", "list"], "alpha", "deny", "refused by the parser"),
+    (["api", "repos/Hyodar/tundra/pulls/1/comments"], "alpha", "allow", "api shape read"),
+    (["api", "repos/Hyodar/tundra/pulls/1"], "alpha", "deny", "unlisted api shape"),
+]
+
+
+@pytest.mark.parametrize("argv,worker,want,note", CASES, ids=[c[3] + ": " + " ".join(c[0])[:40] for c in CASES])
+def test_decide(argv, worker, want, note):
+    assert decide(argv, worker) == want
+
+
+def test_rule_cannot_lower_the_sensitive_floor():
+    p = pol(repos={"a/b": {"reads": "auto", "writes": "auto"}}, rules=[{"op": "pr merge", "repo": "a/b", "outcome": "allow"}])
+    assert decide(["pr", "merge", "1", "--squash", "-R", "a/b"], policy=p) == "approve"
+
+
+def test_rule_for_calls_without_a_repository():
+    p = pol(rules=[{"repo": "", "op": "auth status", "outcome": "allow"}])
+    assert decide(["auth", "status"], policy=p) == "allow"
+    assert decide(["search", "issues", "x"], policy=p) == "approve"
+
+
+def test_unscoped_write_is_never_automatic():
+    p = pol(rules=[{"repo": "", "op": "repo create", "outcome": "allow"}])
+    assert decide(["repo", "create", "x", "--private"], policy=p) == "approve"
+
+
+@pytest.mark.parametrize("bad,why", [
+    ({"surprise": 1}, "unknown policy keys"),
+    ({"unscoped": {"reads": "auto", "writes": "auto"}}, "unscoped.writes"),
+    ({"repos": {"a/b": {}, "A/B": {}}}, "differ only by case"),
+    ({"repos": {"a/b": {"reads": "maybe"}}}, "must be one of"),
+    ({"workers": {"Bad Name": {"repos": {}}}}, "workers."),
+    ({"rules": [{"op": "pr merge", "outcome": "sure"}]}, "outcome"),
+    ({"rules": [{"op": "pr merge", "outcome": "allow", "when": "always"}]}, "keys"),
+    ({"api_shapes": {"rest": [{"method": "GET", "path": "repos/{owner}/{nope}"}]}}, "unknown placeholder"),
+    ({"api_shapes": {"rest": [{"method": "GET", "path": "/user"}]}}, "relative path"),
+    ({"api_shapes": {"graphql": {"x": {"query": "mutation{ a }", "kind": "read"}}}}, "mutation is a write"),
+])
+def test_validate_rejects(bad, why):
+    with pytest.raises(ValueError, match=why):
+        P.validate_policy({**P.DEFAULT_POLICY, **bad})
+
+
+def test_old_policy_files_still_load():
+    old = {"default": {"reads": "auto", "writes": "approve"}, "unscoped": {"reads": "auto", "writes": "approve"},
+           "repos": {"a/b": {"reads": "auto", "writes": "approve"}}, "always_approve": ["pr merge"], "always_deny": ["repo delete"]}
+    p = P.validate_policy(old)
+    assert p["workers"] == {} and p["rules"] == [] and p["api_shapes"]["rest"]
+
+
+def test_policy_version_names_the_content():
+    a = P.policy_version(BASE)
+    assert a == P.policy_version(P.validate_policy(BASE))
+    assert a != P.policy_version(pol(always_deny=["x"]))
+
+
+def test_redact():
+    assert P.redact(["api", "x", "-f", "token=abc", "--raw-field=password=p", "-f", "private=false"]) == \
+        ["api", "x", "-f", "token=[redacted]", "--raw-field=password=[redacted]", "-f", "private=false"]

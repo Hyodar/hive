@@ -334,6 +334,17 @@ install -m 755 "$SCRIPT_DIR/tools/notify/notify" "$BIN_DIR/alertme"
 install -m 755 "$SCRIPT_DIR/tools/notify/notify" "$BIN_DIR/promptme"
 log_success "gh, alertme, promptme (relay to the gate once the manager enrolls this worker)"
 
+# ---- Egress filter ----
+# Installed here, loaded by the manager once it has pushed the allowlist (hive worker egress).
+
+install -m 755 "$SCRIPT_DIR/tools/egress/hive-egress" /usr/local/sbin/hive-egress
+install -m 644 "$SCRIPT_DIR/tools/egress/hive-egress.service" "$SCRIPT_DIR/tools/egress/hive-egress-refresh.service" \
+    "$SCRIPT_DIR/tools/egress/hive-egress-refresh.timer" /etc/systemd/system/
+command -v nft >/dev/null || apt-get install -y nftables
+systemctl daemon-reload
+systemctl enable hive-egress.service hive-egress-refresh.timer >/dev/null 2>&1
+log_success "hive-egress (default-deny outbound, applied by the manager)"
+
 log_success "All agent tools installed"
 
 echo ""

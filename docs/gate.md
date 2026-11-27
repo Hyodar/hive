@@ -30,9 +30,19 @@ The relay learns which key authenticated from sshd's `ExposeAuthInfo`, so a work
 
 `alertme` and `promptme` on a worker are calls to the same relay with a notification instead of a gh command. The gate accepts them only from allowed callers, at most twenty per caller in ten minutes and two open questions at a time, and renders them as untrusted text: the message starts with the worker's name as the gate knows it, the agent's title and description are escaped inside a quote block, and no message an agent sends ever carries buttons. A `promptme` question waits until you reply to that Telegram message (or its timeout passes, exit 2) and prints your reply on the worker.
 
+## Requests
+
+Every call becomes a request stored in the gate's SQLite database before anything runs. A read the policy allows runs at once; a write that needs approval waits as `queued` while the gate reads what it acts on from GitHub (the pull request's head commit and diff stat, or the branch a new pull request would come from) and asks you. The Telegram message and the UI show those gate-derived facts separately from the command and from whatever the agent wrote into it, because an agent's title or body can say anything. Approving binds to a digest over the whole request, including file contents and the head commit it was judged against; if the pull request moved in the meantime, the request expires instead of running against something you did not see.
+
+A write that times out or loses its connection to GitHub ends as `unknown`: the gate cannot tell whether GitHub applied it, so it does not try again on its own. Check GitHub, then settle it with `hive gate reconcile <id> done|failed` or send it again with `hive gate retry <id>`, which creates a new request judged afresh. The shim gives every call a request id and repeats it when ssh drops, so a retry after a lost connection attaches to the request the gate already has instead of sending it twice.
+
+## Containment
+
+`hive worker suspend <name>` is the button for a worker you no longer trust. The gate marks the caller suspended so every call fails, cancels its waiting requests and drops its tailnet addresses in the gate's firewall, which also cuts open sessions; the same happens from the suspend button in the web UI. The manager then switches the worker's own egress filter to replies-to-ssh-only, which only helps against an agent that has not taken root, since one that has can undo it. `hive worker resume <name>` reverses both. For a worker that must not come back, `hive worker rm` revokes its key for good.
+
 ## Operating it
 
-From the manager, `hive gate status`, `hive gate log`, `hive gate show <id>`, `hive gate approve <id>` and `hive gate reject <id> [why]` wrap `ghgatectl` over ssh as root; `hive gate policy` prints the policy and `hive gate policy edit` opens it in an editor on the gate. Anything else `ghgatectl` offers is reachable as `hive gate ctl <args>`. The web UI at `http://<gate>:8484` shows pending requests, callers, the policy and the history; its first visit asks for the setup code the daemon sends to Telegram (also in `journalctl -u ghgate`) and a password.
+From the manager, `hive gate status`, `hive gate log`, `hive gate show <id>`, `hive gate approve <id> [digest]`, `hive gate reject <id> [why]`, `hive gate reconcile` and `hive gate retry` wrap `ghgatectl` over ssh as root; `hive gate policy` prints the policy and `hive gate policy edit` opens it in an editor on the gate. Anything else `ghgatectl` offers is reachable as `hive gate ctl <args>`. The web UI at `http://<gate>:8484` shows pending requests, callers, the policy and the history; its first visit asks for the setup code the daemon sends to Telegram (also in `journalctl -u ghgate`) and a password.
 
 ## `/etc/ghgate/config.json`
 

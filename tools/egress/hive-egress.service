@@ -1,0 +1,12 @@
+[Unit]
+Description=hive: default-deny egress for agents
+After=network-online.target tailscaled.service nftables.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hive-egress apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

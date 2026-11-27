@@ -17,6 +17,10 @@ Agents run as the `worker` user, which has passwordless sudo: hive does not try 
 
 `gh` on a worker is a shim that relays every call to the gate, and `alertme` and `promptme` send messages to your Telegram through the gate as well; none of them needs a credential beyond the worker's caller key in `/etc/hive/gate/`, which is generated on the worker and never leaves it. Setup enrolls that key with the gate, after which the worker is held until you allow it once (`hive gate allow <name>` or the Telegram button). `hive worker rm` revokes the key on the gate before dropping the worker from the registry, and `hive worker enroll <name>` repeats enrollment, for instance for a worker set up before the gate existed. [The gate docs](gate.md) explain what happens to a call on the other side.
 
+## Egress
+
+Outbound traffic from a worker is denied by default. `hive-egress` loads an nftables table that lets through loopback, the tailnet (and with it the gate), Tailscale's own connections, the system resolver, time sync and whatever `~/.hive/egress-allow.txt` on the manager lists: model provider APIs and package mirrors to start with, as hostnames resolved again every ten minutes, or as addresses and CIDRs. Setup pushes the list and loads the filter at the end, after the installers have downloaded what they need; `hive worker egress <name>` pushes an edited list, `hive worker egress <name> status` shows what is loaded and `--no-egress` at setup skips it. Agents run as root, so the filter guards against accidents and careless exfiltration rather than against an agent determined to remove it; the gate is what keeps the GitHub token out of reach either way.
+
 ## Manager state
 
-Everything the manager knows lives in `~/.hive/`: `config.json` for the role, `workers.json` for the registry and the per-worker repository names, and `ssh/` for the quick-ssh keys.
+Everything the manager knows lives in `~/.hive/`: `config.json` for the role and the gate's address and pinned host key, `workers.json` for the registry and the per-worker repository names, `egress-allow.txt` for the workers' outbound allowlist, and `ssh/` for the quick-ssh keys.

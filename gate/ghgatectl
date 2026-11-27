@@ -2,9 +2,11 @@
 """ghgatectl: operator CLI for ghgated (talks to /run/ghgate/admin.sock)."""
 import fcntl
 import getpass
+import ipaddress
 import json
 import os
 import re
+import subprocess
 import socket
 import struct
 import sys
@@ -14,6 +16,8 @@ ADMIN_SOCK = os.environ.get("GHGATE_ADMIN_SOCK", "/run/ghgate/admin.sock")
 CONFIG = "/etc/ghgate/config.json"
 AUTHORIZED_KEYS = os.environ.get("GHGATE_AUTHORIZED_KEYS", "/etc/ssh/ghgate_authorized_keys")
 RELAY = "/usr/local/lib/ghgate/ghgate_client.py"
+SUSPENDED_FILE = "/var/lib/ghgate/suspended.json"
+TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$")
 sys.path.insert(0, "/usr/local/lib/ghgate")
@@ -21,7 +25,9 @@ sys.path.insert(0, "/usr/local/lib/ghgate")
 USAGE = """usage: ghgatectl <command>
   status                         gateway state, pending requests
   pending                        list pending requests
-  approve <id> | deny <id> [why] | cancel <id>
+  approve <id> [digest-prefix] | deny <id> [why] | cancel <id>
+  reconcile <id> done|failed [note]   settle a request whose outcome is unknown, after checking GitHub
+  retry <id>                     send an unknown or failed request again as a new request (judged afresh)
   pause [reason] | resume
   history [n]                    recent requests
   search <text> [status]         requests matching text (id, command, repo, op, reason, who, host), newest first
@@ -37,6 +43,9 @@ USAGE = """usage: ghgatectl <command>
   forget-client <caller>         drop the record; the key is asked about again on its next call
   enroll <worker> <ssh-ed25519 key>   let a worker's key reach the relay; its first call is held until allowed
   revoke <worker>                remove the worker's key from the relay and cancel its pending requests
+  suspend <worker> | resume <worker>   contain a worker: calls fail, pending requests cancelled, its tailnet
+                                 addresses dropped by the gate's firewall; resume undoes it
+  nft-sync [--from-file]         load the suspended workers' addresses into nftables (root; the path unit runs it)
   reload                         re-read /etc/ghgate/config.json"""
 
 
@@ -82,11 +91,33 @@ def set_worker_key(name, pubkey):
         os.replace(tmp, AUTHORIZED_KEYS)
 
 
+def nft_sync(suspended):
+    """Replace the gate firewall's drop sets with the tailnet addresses of suspended callers."""
+    v4, v6 = set(), set()
+    for ips in suspended.values():
+        for ip in ips:
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if any(a in n for n in TAILNET):
+                (v4 if a.version == 4 else v6).add(str(a))
+    script = "flush set inet filter hive_suspended4\nflush set inet filter hive_suspended6\n"
+    if v4:
+        script += f"add element inet filter hive_suspended4 {{ {', '.join(sorted(v4))} }}\n"
+    if v6:
+        script += f"add element inet filter hive_suspended6 {{ {', '.join(sorted(v6))} }}\n"
+    r = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True)
+    if r.returncode != 0:
+        sys.exit(f"nft failed: {r.stderr.strip()} (is gate/etc/nftables.conf loaded?)")
+    return sorted(v4) + sorted(v6)
+
+
 def fmt_rows(rows):
     for r in rows:
         ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
         ec = "" if r.get("exit_code") is None else f" exit={r['exit_code']}"
-        print(f"#{r['id']:<5} {ts} {r['status']:<9} {r['decision'] or '':<9}{ec:<8} {r['repo'] or '-':<32} {r['cmdline'][:110]}")
+        print(f"#{r['id']:<5} {ts} {r['status']:<9} {r.get('caller') or '-':<22}{ec:<8} {r['repo'] or '-':<32} {r['cmdline'][:110]}")
 
 
 def fmt_clients_short(clients):
@@ -111,14 +142,48 @@ def main(argv):
         r = call("status")
         print(f"gateway: {'PAUSED' if r['paused'] else 'active'}" + (f" ({r['paused_info']})" if r["paused"] else ""))
         print(f"account: {r['account']}\nui: {' '.join(r['ui'])}\ncallers: {fmt_clients_short(r.get('clients', []))}")
-        print(f"db: {r.get('db_bytes', 0) / 1048576:.1f} MB on disk, cap {r.get('db_cap_mb', 0):.0f} MB (oldest stored outputs are evicted first)\npending: {len(r['pending'])}")
+        print(f"db: {r.get('db_bytes', 0) / 1048576:.1f} MB on disk, cap {r.get('db_cap_mb', 0):.0f} MB (oldest stored outputs are evicted first)")
+        print(f"policy: {r.get('policy_version', '')[:12]}" + (f"\ngh: {r['gh_problem']}" if r.get("gh_problem") else ""))
+        print(f"pending: {len(r['pending'])}")
         fmt_rows(r["pending"])
+        if r.get("unknown"):
+            print(f"unknown outcome (check GitHub, then reconcile or retry): {len(r['unknown'])}")
+            fmt_rows(r["unknown"])
     elif cmd == "pending":
         fmt_rows(call("pending")["pending"])
-    elif cmd in ("approve", "deny", "cancel"):
+    elif cmd == "approve" and args:
+        r = call("approve", id=int(args[0]), **({"digest": args[1]} if len(args) > 1 else {}))
+        print(r["msg"])
+        return 0 if r["ok"] else 1
+    elif cmd in ("deny", "cancel") and args:
         r = call(cmd, id=int(args[0]), reason=" ".join(args[1:]))
         print(r["msg"])
         return 0 if r["ok"] else 1
+    elif cmd == "reconcile" and len(args) >= 2:
+        r = call("reconcile", id=int(args[0]), outcome=args[1], note=" ".join(args[2:]))
+        print(r["msg"])
+        return 0 if r["ok"] else 1
+    elif cmd == "retry" and len(args) == 1:
+        r = call("retry", id=int(args[0]))
+        print(r["msg"])
+        return 0 if r["ok"] else 1
+    elif cmd in ("suspend", "resume") and len(args) == 1:
+        r = call("suspend" if cmd == "suspend" else "unsuspend", name=args[0])
+        print(r["msg"])
+        if r["ok"]:
+            dropped = nft_sync(r["suspended"])
+            print("firewall drops: " + (", ".join(dropped) or "none"))
+        return 0 if r["ok"] else 1
+    elif cmd == "nft-sync":
+        if args[:1] == ["--from-file"]:
+            try:
+                with open(SUSPENDED_FILE) as f:
+                    suspended = json.load(f)
+            except (OSError, ValueError):
+                suspended = {}
+        else:
+            suspended = call("suspended")["suspended"]
+        print("firewall drops: " + (", ".join(nft_sync(suspended)) or "none"))
     elif cmd == "pause":
         call("pause", reason=" ".join(args))
         print("paused")
@@ -133,11 +198,18 @@ def main(argv):
         fmt_rows(reversed(call("history", n=int(args[0]) if args else 30)["rows"]))
     elif cmd == "show":
         r = call("show", id=int(args[0]))["request"]
-        for k in ("id", "status", "decision", "decided_by", "reason", "op", "kind", "repo", "detail", "source", "host", "exit_code"):
-            print(f"{k:12} {r.get(k)}")
-        print("argv        ", json.loads(r["exec_argv"] or r["argv"]))
-        if r.get("stdin_text"):
-            print("--- stdin ---\n" + r["stdin_text"])
+        for k in ("id", "status", "decided_by", "reason", "caller", "op", "kind", "repo", "detail", "host", "exit_code",
+                  "digest", "policy_version", "retry_of"):
+            print(f"{k:15} {r.get(k)}")
+        print(f"{'command':15} {r['cmdline']}")
+        for k, v in sorted((r.get("facts") or {}).items()):
+            print(f"{'fact ' + k:15} {v}")
+        for k, v in sorted((r.get("preconditions") or {}).items()):
+            print(f"{'bound ' + k:15} {v}")
+        for i in r.get("inputs") or []:
+            print(f"{'input':15} {i['name']} ({i['size']} B, {i['ref'][:17]})")
+        for t in r.get("agent_text") or []:
+            print(f"--- agent text: {t['label']} ---\n{t['text']}")
         print("--- output ---\n" + (r.get("output_text") or ""))
     elif cmd == "policy":
         if not args:

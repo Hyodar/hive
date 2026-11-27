@@ -4,4 +4,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from gatekit import no_processes, gw  # noqa: E402,F401
+from gatekit import gw, no_processes  # noqa: E402,F401
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "local_gh: runs the installed gh's local --help output, never a request")

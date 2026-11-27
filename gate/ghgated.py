@@ -28,7 +28,6 @@ import shlex
 import shutil
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -38,12 +37,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ops  # noqa: E402
 import policy  # noqa: E402
+from store import STATES, Store, zpack  # noqa: E402
 
 CONFIG_PATH = os.environ.get("GHGATE_CONFIG", "/etc/ghgate/config.json")
 STATE_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/ghgate")
@@ -56,8 +56,15 @@ POLICY_PATH = os.path.join(STATE_DIR, "policy.json")
 GH_CONFIG_DIR = os.path.join(STATE_DIR, "gh")
 
 F_OUT, F_ERR, F_EXIT = 1, 2, 3
-EXIT_PENDING, EXIT_BLOCKED, EXIT_PAUSED = 75, 77, 75
+EXIT_PENDING, EXIT_BLOCKED, EXIT_PAUSED, EXIT_UNKNOWN = 75, 77, 75, 75
+PAUSED_REASON = "the gateway is paused"
+MAX_FILES = 8                    # files one call may send for --body-file and friends
+CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+# gh stderr that means the request may have reached GitHub without an answer coming back
+UNKNOWN_RE = re.compile(r"timeout|timed out|deadline exceeded|connection reset|connection refused|unexpected EOF|"
+                        r"TLS handshake|HTTP 50[234]|i/o timeout|no such host|network is unreachable|broken pipe", re.I)
 MAX_STDIN = 8 * 1024 * 1024
+MAX_BUNDLE = 16 * 1024 * 1024    # files and stdin, base64 in JSON, sent by the shim on the ssh channel
 MAX_STORED_OUTPUT = 512 * 1024
 EXEC_TIMEOUT = 45 * 60
 MAX_PENDING_PER_SOURCE = 10      # approvals one client may have waiting at once
@@ -196,19 +203,9 @@ def output_summary(frames, code):
     return f"<pre>{html.escape(clip_head(text))}</pre>" if text else "<i>no output</i>"
 
 
-# ---- stored blobs: zlib since 2026-11-07 (rows with enc=0 are raw) ----------------
-
 def printable(s):
     """s with control characters shown as escapes, so a command reads the same on Telegram, the UI and the log."""
     return "".join(c if c >= " " and c != "\x7f" else f"\\x{ord(c):02x}" for c in s)
-
-
-def zpack(b):
-    return zlib.compress(b, 6) if b else b
-
-
-def zunpack(b, enc):
-    return zlib.decompress(b) if (b and enc) else b
 
 
 # ---- password hashing ----------------------------------------------------------
@@ -246,32 +243,85 @@ def recv_exact(sock, n):
 
 def recv_msg(sock):
     (n,) = struct.unpack("!I", recv_exact(sock, 4))
-    if n > MAX_STDIN * 4 // 3 + 1024 * 1024:
+    if n > MAX_BUNDLE * 4 // 3 + 1024 * 1024:
         raise ValueError("message too large")
     return json.loads(recv_exact(sock, n).decode())
 
 
 # ---- run registry ----------------------------------------------------------------
 
+# ---- requests: digests, the agent's own words, inputs for execution ------------------------
+
+def sha256_hex(s):
+    return hashlib.sha256(s.encode() if isinstance(s, str) else s).hexdigest()
+
+
+def request_digest(rec):
+    """What an approval binds: the call (content digest), this request's one-use id, its expiry, the
+    preconditions read from GitHub, the policy that judged it and the caller."""
+    return sha256_hex(ops.canonical({k: rec.get(k) for k in
+                                     ("content_digest", "uid", "expires_at", "preconditions", "policy_version", "caller")}))
+
+
+AGENT_FIELDS = ("--title", "--subject", "--body", "--notes", "--comment", "--description", "--name")
+
+
+def agent_text(op, files):
+    """The free text an agent wrote into the call (titles, bodies, file contents), for the approver to read as such."""
+    out = []
+    for f in AGENT_FIELDS:
+        v = op.params.get(f)
+        if isinstance(v, str) and v:
+            out.append({"label": f.lstrip("-"), "text": v[:4000]})
+    for ref, meta in sorted(op.files.items()):
+        data = files.get(meta["name"]) or b""
+        out.append({"label": meta["flag"].lstrip("-"), "text": data[:4000].decode("utf-8", "replace"),
+                    "sha256": ref[5:], "size": meta["size"]})
+    for c, k, v in (op.params.get("fields") or []) if isinstance(op.params.get("fields"), list) else []:
+        if k in ("body", "title"):
+            out.append({"label": k, "text": str(v)[:4000]})
+    return out
+
+
+def materialize(argv, files, tmp):
+    """argv with every --flag=file:<sha256> pointing at that content written into the scratch directory."""
+    out = []
+    for tok in argv:
+        flag, eq, ref = tok.partition("=")
+        if eq and flag.startswith("--") and ref.startswith("file:"):
+            if ref not in files:
+                raise ValueError(f"{flag}: the stored input {ref[:17]} is missing")
+            data = files[ref][1]
+            if sha256_hex(data) != ref[5:]:
+                raise ValueError(f"{flag}: the stored input does not match its digest")
+            path = os.path.join(tmp, "input-" + ref[5:21])
+            with open(path, "wb") as f:
+                f.write(data)
+            tok = f"{flag}={path}"
+        out.append(tok)
+    return out
+
+
+def unpack_frames(buf):
+    off = 0
+    while off + 5 <= len(buf):
+        k, n = struct.unpack("!BI", buf[off:off + 5])
+        yield k, buf[off + 5:off + 5 + n]
+        off += 5 + n
+
+
 class Run:
-    def __init__(self, rid, req):
+    """Live output of one request while it executes, for the caller that sent it and anyone attached with `wait`."""
+
+    def __init__(self, rid):
         self.id = rid
-        self.req = req              # dict: argv, exec_argv, op, kind, repo, hints, stdin, source, ...
-        self.status = "pending"     # pending|running|done|denied|expired|cancelled|blocked|paused
-        self.decision = None
-        self.decided_by = None
         self.exit_code = None
+        self.done = False
         self.frames = []
         self.stored = 0
         self.truncated = False
         self.subs = []
         self.lock = threading.Lock()
-        self.cond = threading.Condition(self.lock)
-        self.created = time.time()
-        self.tg_msg = None
-        self.tg_text = None
-        self.nonce = secrets.token_urlsafe(8)   # ties Telegram buttons to this exact request
-        self.proc = None
 
     def emit(self, kind, data):
         with self.lock:
@@ -293,21 +343,20 @@ class Run:
     def finish(self, code):
         with self.lock:
             self.exit_code = code
-            self.status = "done"
+            self.done = True
             for q in self.subs:
                 try:
                     q.put_nowait((F_EXIT, bytes([code & 0xFF])))
                 except queue.Full:
                     q.dropped = True
             self.subs = []
-            self.cond.notify_all()
 
     def attach(self):
         with self.lock:
             q = queue.Queue(maxsize=SUB_QUEUE_FRAMES)
             q.dropped = False
             replay = list(self.frames)
-            if self.status == "done":
+            if self.done:
                 replay.append((F_EXIT, bytes([(self.exit_code or 0) & 0xFF])))
             else:
                 self.subs.append(q)
@@ -325,29 +374,12 @@ class Run:
 class Gateway:
     def __init__(self):
         self.cfg = load_config()
+        self.store = Store(DB_PATH)
         self.runs = {}
         self.runs_lock = threading.Lock()
-        self.db_lock = threading.Lock()
-        self.db = sqlite3.connect(DB_PATH, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at REAL, decided_at REAL, finished_at REAL,
-            status TEXT, decision TEXT, decided_by TEXT, reason TEXT,
-            op TEXT, kind TEXT, repo TEXT, argv TEXT, exec_argv TEXT, detail TEXT,
-            source TEXT, host TEXT, hints TEXT,
-            stdin BLOB, stdin_len INTEGER,
-            exit_code INTEGER, output BLOB, output_truncated INTEGER DEFAULT 0)""")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""")
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}
-        for col, decl in (("enc", "INTEGER DEFAULT 0"), ("evicted", "INTEGER DEFAULT 0"), ("caller", "TEXT DEFAULT ''")):
-            if col not in cols:
-                self.db.execute(f"ALTER TABLE requests ADD COLUMN {col} {decl}")
-        self.db.commit()
-        if self.db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
-            # incremental vacuum lets the size cap actually return pages to the OS; switching needs one VACUUM
-            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            self.db.execute("VACUUM")
+        self.changed = threading.Condition()   # notified on every request transition
+        self.tg_msgs = {}                      # request id -> (Telegram message id, text)
+        self.gh_problem = None                 # set when the installed gh is not the pinned release family
         self._policy_cache = (None, None)
         self.sessions = {}
         self.login_fail = {}
@@ -369,18 +401,14 @@ class Gateway:
         self.notify_times = collections.defaultdict(collections.deque)
         self.prompts = {}                    # Telegram message id -> {"caller", "event", "reply"}
         self.prompt_lock = threading.Lock()
-        self._load_pending()
+        self.recover()
 
     # -- settings / policy --
     def setting(self, key, default=None):
-        with self.db_lock:
-            row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        return self.store.setting(key, default)
 
     def set_setting(self, key, value):
-        with self.db_lock:
-            self.db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, json.dumps(value)))
-            self.db.commit()
+        self.store.set_setting(key, value)
 
     # -- UI password: stored in the state db (the sandbox cannot write /etc/ghgate); a value in config.json is legacy --
     def password_hash(self):
@@ -590,9 +618,64 @@ class Gateway:
         log(f"caller {cid} revoked by {by}, {voided} pending requests cancelled")
         return True, f"{cid} revoked, {voided} pending requests cancelled"
 
+    def suspend(self, name, by):
+        """Containment: the caller's calls fail, its waiting requests are cancelled, its addresses are dropped
+        by the gate's firewall (ghgatectl applies them as root). `unsuspend` undoes it."""
+        cid = self.resolve_caller(name)
+        with self.client_lock:
+            rec = self.clients.get(cid)
+            if not rec:
+                return False, "unknown caller"
+            if rec["status"] == "suspended":
+                return True, f"{cid} already suspended"
+            rec["before_suspend"] = rec["status"]
+            rec["status"] = "suspended"
+            rec["decided_by"] = by
+            rec["decided_at"] = time.time()
+            self.save_clients()
+            self.client_nonce.pop(cid, None)
+            self.client_lock.notify_all()
+        voided = self.void_pending(cid, by, "caller suspended")
+        self.write_suspended()
+        log(f"caller {cid} suspended by {by}, {voided} requests cancelled")
+        self.notify("client", f"⛔ <b>Suspended</b> {self.client_label(cid)} by {html.escape(by)}; {voided} requests cancelled")
+        return True, f"{cid} suspended, {voided} pending requests cancelled"
+
+    def unsuspend(self, name, by):
+        cid = self.resolve_caller(name)
+        with self.client_lock:
+            rec = self.clients.get(cid)
+            if not rec or rec["status"] != "suspended":
+                return False, "not a suspended caller"
+            rec["status"] = rec.pop("before_suspend", "allowed") or "allowed"
+            if rec["status"] == "suspended":
+                rec["status"] = "allowed"
+            rec["decided_by"] = by
+            rec["decided_at"] = time.time()
+            self.save_clients()
+            self.client_lock.notify_all()
+        self.write_suspended()
+        log(f"caller {cid} resumed by {by} ({rec['status']})")
+        return True, f"{cid} resumed ({rec['status']})"
+
+    def suspended_addresses(self):
+        with self.client_lock:
+            return {cid: [ip for ip in rec.get("ips") or [] if in_tailnet(ip)] for cid, rec in self.clients.items()
+                    if rec.get("status") == "suspended"}
+
+    def write_suspended(self):
+        """The suspended callers' tailnet addresses, for the root path unit that loads them into nftables."""
+        path = os.path.join(STATE_DIR, "suspended.json")
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.suspended_addresses(), f, sort_keys=True)
+            os.replace(tmp, path)
+        except OSError as e:
+            log(f"could not write {path}: {e}")
+
     def void_pending(self, cid, by, reason):
-        with self.runs_lock:
-            mine = [r.id for r in self.runs.values() if r.status == "pending" and r.req.get("caller") == cid]
+        mine = [r["id"] for r in self.store.rows(1000, ("queued", "approved"), cid)]
         return sum(1 for rid in mine if self.cancel(rid, by, reason=reason)[0])
 
     def client_status(self, cid):
@@ -729,119 +812,48 @@ class Gateway:
         send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
         return False
 
-    # -- db --
-    def _load_pending(self):
-        """Requests left pending by a previous daemon instance are expired."""
-        with self.db_lock:
-            self.db.execute("UPDATE requests SET status='expired', decision='expired', reason='daemon restarted', finished_at=? WHERE status IN ('pending','running')", (time.time(),))
-            self.db.commit()
+    # -- request store --
+    def recover(self):
+        """A restart loses the gh processes and the waiting callers, never the requests."""
+        for rid in self.store.ids_in("executing"):
+            self.store.transition(rid, "executing", "unknown", finished_at=time.time(),
+                                  reason="the daemon restarted while it ran; check GitHub, then hive gate reconcile")
+        for rid in self.store.ids_in("approved"):
+            self.store.transition(rid, "approved", "queued", decision=None, decided_by=None,
+                                  reason="the daemon restarted before it ran; approve it again")
 
-    def insert_request(self, req, status, decision, reason):
-        # blocked and paused calls never run, so their stdin is not kept; the rest is capped (the run gets all of it)
-        keep = req["stdin"] if req.get("stdin") and status not in ("blocked", "paused") and not req.get("stdin_sensitive") else None
-        stdin_store = zpack(keep[:MAX_STORED_STDIN]) if keep else None
-        with self.db_lock:
-            cur = self.db.execute(
-                """INSERT INTO requests(created_at,status,decision,reason,op,kind,repo,argv,exec_argv,detail,source,host,hints,stdin,stdin_len,enc,caller)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)""",
-                (time.time(), status, decision, reason, req["op"], req["kind"], req["repo"],
-                 json.dumps(req["argv_disp"]), json.dumps(req["exec_disp"]), req.get("detail", ""),
-                 req["source"], req["host"], json.dumps(req["hints"]),
-                 stdin_store, len(req["stdin"] or b""), req.get("caller", "")))
-            self.db.commit()
-            return cur.lastrowid
+    def transition(self, rid, frm, to, **fields):
+        moved = self.store.transition(rid, frm, to, **fields)
+        if moved:
+            with self.changed:
+                self.changed.notify_all()
+        return moved
 
-    def update_request(self, rid, **fields):
-        cols = ", ".join(f"{k}=?" for k in fields)
-        with self.db_lock:
-            self.db.execute(f"UPDATE requests SET {cols} WHERE id=?", (*fields.values(), rid))
-            self.db.commit()
+    def view(self, r):
+        """A request row as callers, ghgatectl and the UI see it: display argv and command line."""
+        if r is None:
+            return None
+        r = dict(r)
+        r.pop("stdin", None)
+        r.pop("output", None)
+        shown = [printable(a) for a in policy.redact(r.get("exec_argv") or [])]
+        r["exec_disp"] = shown
+        r["cmdline"] = "gh " + " ".join(shlex.quote(a) for a in shown)
+        return r
 
     def row(self, rid):
-        with self.db_lock:
-            self.db.row_factory = sqlite3.Row
-            r = self.db.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
-            self.db.row_factory = None
-        if not r:
-            return None
-        d = dict(r)
-        d["output"] = zunpack(d.get("output"), d.get("enc"))
-        d["stdin"] = zunpack(d.get("stdin"), d.get("enc"))
-        return d
+        return self.store.get(rid)
 
-    def rows(self, limit=50, status=None):
-        with self.db_lock:
-            self.db.row_factory = sqlite3.Row
-            if status:
-                rs = self.db.execute("SELECT * FROM requests WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()
-            else:
-                rs = self.db.execute("SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            self.db.row_factory = None
-        return self._dicts(rs)
-
-    SEARCH_COLS = ("exec_argv", "argv", "repo", "op", "reason", "decided_by", "host", "source", "detail", "caller")
+    def rows(self, limit=50, status=None, caller=None):
+        return [self.view(r) for r in self.store.rows(limit, status, caller)]
 
     def search(self, q="", status="", repo="", offset=0, limit=50):
-        """Paginated history: free text over the command and its metadata, exact status, exact repo."""
-        where, args = [], []
-        if status:
-            where.append("status=?")
-            args.append(status)
-        if repo:
-            where.append("lower(repo)=?")
-            args.append(repo.lower())
-        if q:
-            like = "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-            where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '!'" for c in self.SEARCH_COLS) + " OR id=?)")
-            num = q.lstrip("#")
-            args += [like] * len(self.SEARCH_COLS) + [int(num) if num.isdecimal() and num.isascii() and len(num) <= 9 else -1]
-        sql = (" WHERE " + " AND ".join(where)) if where else ""
-        with self.db_lock:
-            total = self.db.execute(f"SELECT count(*) FROM requests{sql}", args).fetchone()[0]
-            self.db.row_factory = sqlite3.Row
-            rs = self.db.execute(f"SELECT * FROM requests{sql} ORDER BY id DESC LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
-            self.db.row_factory = None
-        return {"rows": self._dicts(rs), "total": total, "offset": offset, "limit": limit}
-
-    def _dicts(self, rs):
-        out = []
-        for r in rs:
-            d = dict(r)
-            d.pop("stdin", None)
-            d.pop("output", None)
-            d["argv"] = json.loads(d["argv"])
-            d["exec_argv"] = json.loads(d["exec_argv"]) if d.get("exec_argv") else d["argv"]
-            d["hints"] = json.loads(d["hints"]) if d.get("hints") else {}
-            d["cmdline"] = "gh " + " ".join(shlex.quote(a) for a in d["exec_argv"])
-            out.append(d)
-        return out
+        res = self.store.search(q, status, repo, offset, limit)
+        res["rows"] = [self.view(r) for r in res["rows"]]
+        return res
 
     def prune(self):
-        days = int(self.cfg.get("retention_days") or 0)
-        if days > 0:
-            with self.db_lock:
-                n = self.db.execute("DELETE FROM requests WHERE created_at < ? AND status NOT IN ('pending','running')",
-                                    (time.time() - days * 86400,)).rowcount
-                self.db.commit()
-            if n:
-                log(f"pruned {n} requests older than {days} days")
-        cap = int(float(self.cfg.get("max_db_mb") or 0) * 1024 * 1024)
-        if cap > 0:
-            self.enforce_db_cap(cap)
-        with self.db_lock:
-            try:
-                self.db.execute("PRAGMA incremental_vacuum")
-                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error as e:
-                log(f"vacuum/checkpoint failed: {e}")
-
-    def db_used(self):
-        """Bytes of live pages (freed pages are returned to the OS by the next incremental vacuum)."""
-        with self.db_lock:
-            pc = self.db.execute("PRAGMA page_count").fetchone()[0]
-            fl = self.db.execute("PRAGMA freelist_count").fetchone()[0]
-            ps = self.db.execute("PRAGMA page_size").fetchone()[0]
-        return (pc - fl) * ps
+        self.store.prune(int(self.cfg.get("retention_days") or 0), int(float(self.cfg.get("max_db_mb") or 0) * 1024 * 1024), log)
 
     def db_size(self):
         """Bytes on disk: main file plus the write-ahead log."""
@@ -852,32 +864,6 @@ class Gateway:
             except OSError:
                 pass
         return total
-
-    def enforce_db_cap(self, cap):
-        """Keep live data under max_db_mb: the oldest stored outputs/stdins go first (audit rows stay),
-        whole rows only if that is not enough. Shrinks to 90 % of the cap so this runs rarely."""
-        if self.db_used() <= cap:
-            return
-        target = int(cap * 0.9)
-        evicted = deleted = 0
-        while self.db_used() > target:
-            with self.db_lock:
-                n = self.db.execute("""UPDATE requests SET output=NULL, stdin=NULL, evicted=1 WHERE id IN (
-                                         SELECT id FROM requests WHERE evicted=0 AND status NOT IN ('pending','running')
-                                         AND (output IS NOT NULL OR stdin IS NOT NULL) ORDER BY id LIMIT 200)""").rowcount
-                self.db.commit()
-            evicted += n
-            if n == 0:
-                break
-        while self.db_used() > target:
-            with self.db_lock:
-                n = self.db.execute("""DELETE FROM requests WHERE id IN (
-                                         SELECT id FROM requests WHERE status NOT IN ('pending','running') ORDER BY id LIMIT 500)""").rowcount
-                self.db.commit()
-            deleted += n
-            if n == 0:
-                break
-        log(f"database over {cap >> 20} MB: evicted stored output of {evicted} requests, deleted {deleted} requests")
 
     # -- request handling --
     def rate_limited(self, source):
@@ -891,13 +877,34 @@ class Gateway:
         return False
 
     def pending_from(self, cid):
-        with self.runs_lock:
-            return sum(1 for r in self.runs.values() if r.status == "pending" and r.req.get("caller") == cid)
+        return len(self.store.rows(MAX_PENDING_PER_SOURCE + 1, "queued", cid))
 
     @staticmethod
     def owns(cid, row):
         """Whether caller `cid` made the request `row`."""
         return bool(cid) and row.get("caller") == cid
+
+    @staticmethod
+    def worker_of(cid, rec):
+        return rec.get("name") if rec.get("kind") == "worker" and rec.get("name") else cid
+
+    @staticmethod
+    def request_files(msg, stdin):
+        """name -> bytes the shim sent: the files named by file flags, and stdin as '-'."""
+        files = msg.get("files") or {}
+        if not isinstance(files, dict) or len(files) > MAX_FILES:
+            raise ValueError(f"files must be an object with at most {MAX_FILES} entries")
+        out, total = {}, 0
+        for name, b64 in files.items():
+            if not isinstance(name, str) or not 0 < len(name) <= 512 or "\x00" in name or name == "-" or not isinstance(b64, str):
+                raise ValueError("bad file entry")
+            out[name] = base64.b64decode(b64, validate=True)
+            total += len(out[name])
+        if total > MAX_STDIN:
+            raise ValueError("files too large")
+        if stdin is not None:
+            out["-"] = stdin
+        return out
 
     def handle_client(self, conn):
         def fail(text, code=70):
@@ -926,11 +933,29 @@ class Gateway:
             hints = {k: str(v) for k, v in hints.items()
                      if isinstance(k, str) and isinstance(v, (str, int, bool)) and len(str(v)) <= 300}
             stdin = base64.b64decode(msg["stdin"], validate=True) if msg.get("stdin") else None
+            if stdin is not None and len(stdin) > MAX_BUNDLE:
+                raise ValueError("stdin too large")
+            if msg.get("bundle") and mtype == "gh":
+                # the shim sends file contents and its own stdin as one JSON document on the ssh channel
+                bundle = json.loads(stdin or b"{}")
+                if not isinstance(bundle, dict):
+                    raise ValueError("bundle must be an object")
+                inner = base64.b64decode(bundle["stdin"], validate=True) if bundle.get("stdin") else None
+                if inner is not None and len(inner) > MAX_STDIN:
+                    raise ValueError("stdin too large")
+                files = self.request_files({"files": bundle.get("files") or {}}, inner)
+            elif mtype == "gh":
+                if stdin is not None and len(stdin) > MAX_STDIN:
+                    raise ValueError("stdin too large")
+                files = self.request_files(msg, stdin)
+            else:
+                files = {}
+            client_id = msg.get("request_id")
+            if client_id is not None and not (isinstance(client_id, str) and CLIENT_ID_RE.match(client_id)):
+                raise ValueError("request_id must be 8-64 letters, digits or dashes")
             wait_s = max(0, min(int(msg.get("wait", 100)), 3600))
         except Exception as e:
             return fail(f"bad request: {e}")
-        if stdin is not None and len(stdin) > MAX_STDIN:
-            return fail("stdin too large")
         source = str(msg.get("source") or "?")
         key_fp = msg.get("key_fp")
         if not isinstance(key_fp, str) or not key_fp.startswith("SHA256:"):
@@ -946,89 +971,210 @@ class Gateway:
         is_meta = argv[:1] == ["ghgate"]
         if rec["status"] != "allowed" and not self.gate_client(conn, cid, argv):
             return
-
         if is_meta:
             return self.handle_meta(conn, argv[1:], cid)
-
-        c = policy.classify(argv, hints, stdin)
-        exec_argv = c.exec_argv or argv
-        req = {"argv": argv, "exec_argv": exec_argv, "argv_disp": [printable(a) for a in policy.redact(argv)],
-               "exec_disp": [printable(a) for a in policy.redact(exec_argv)], "op": c.op, "kind": c.kind,
-               "repo": c.repo, "repos": c.repos, "sensitive": c.sensitive, "detail": printable(c.detail),
-               "hints": hints, "stdin": stdin, "stdin_sensitive": policy.stdin_sensitive(argv, stdin),
-               "source": source, "node": nid, "caller": cid, "host": host, "classify_reason": c.reason}
-        if c.kind != policy.DENY:
-            ferr = policy.check_files(argv, "/nonexistent")
-            if ferr:
-                c = policy.Classification(policy.DENY, c.op, repo=c.repo, reason=ferr)
-                req["kind"] = policy.DENY
-        verdict, why = policy.decide(c, self.policy())
-        desc = self.describe(req)
-
-        if self.paused and verdict != "blocked":
-            rid = self.insert_request(req, "paused", "paused", "gateway paused")
-            self.update_request(rid, finished_at=time.time())
-            info = self.setting("paused_info") or {}
-            send_frame(conn, F_ERR, f"ghgate: gateway is paused (by {info.get('by','?')}{': ' + info['reason'] if info.get('reason') else ''}); request #{rid} rejected\n".encode())
-            send_frame(conn, F_EXIT, bytes([EXIT_PAUSED]))
-            self.notify("paused", f"⏸ <b>Rejected, gateway paused · #{rid}</b>\n\n{desc}\n<b>Paused by</b> {html.escape(str(info.get('by', '?')))}"
-                                  + (f" · {html.escape(info['reason'])}" if info.get("reason") else ""), key="paused", min_interval=300)
-            return
-        if verdict == "blocked":
-            rid = self.insert_request(req, "blocked", "blocked", why)
-            self.update_request(rid, finished_at=time.time())
-            send_frame(conn, F_ERR, f"ghgate: blocked (#{rid}): {why}\n".encode())
-            send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
-            self.notify("blocked", f"🚫 <b>Blocked · #{rid}</b>\n\n{desc}\n<b>Why</b> {html.escape(why)}", key="blocked:" + req["op"], min_interval=60)
-            return
         with self.admit_lock:
-            if verdict == "approve" and self.pending_from(cid) >= MAX_PENDING_PER_SOURCE:
-                return fail(f"{MAX_PENDING_PER_SOURCE} requests from this caller already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
-            rid = self.insert_request(req, "pending" if verdict == "approve" else "running",
-                                      "pending" if verdict == "approve" else "auto", why)
-            run = Run(rid, req)
-            with self.runs_lock:
-                self.runs[rid] = run
-        if verdict == "run":
-            run.status = "running"
-            run.decision = "auto"
-            threading.Thread(target=self.execute, args=(run,), daemon=True).start()
-            self.stream(conn, run)
-            return
+            row, how = self.submit(argv, hints, files, cid, rec, source, nid, host, client_id)
+        if how == "full":
+            return fail(f"{MAX_PENDING_PER_SOURCE} requests from this caller already wait for approval; cancel some (gh ghgate cancel <id>) or wait", EXIT_PENDING)
+        if how == "conflict":
+            return fail(f"request id {client_id} was already used for a different call (#{row['id']})", 64)
+        rid = row["id"]
+        if how == "existing":
+            send_frame(conn, F_ERR, f"ghgate: request id {client_id} is #{rid} ({row['status']}); attaching\n".encode())
+        elif row["status"] == "queued":
+            urls = " ".join(f"{u}/#req-{rid}" for u in self.ui_urls) or "(UI not bound yet)"
+            send_frame(conn, F_ERR, f"ghgate: #{rid} needs approval ({row['reason']}). Waiting up to {wait_s}s; approve at {urls}\n".encode())
+        return self.follow(conn, rid, wait_s)
 
-        # needs approval
-        urls = " ".join(f"{u}/#req-{rid}" for u in self.ui_urls) or "(UI not bound yet)"
-        send_frame(conn, F_ERR, f"ghgate: #{rid} needs approval ({why}). Waiting up to {wait_s}s; approve at {urls}\n".encode())
-        ui = next((u for u in self.ui_urls if "[" not in u), self.ui_urls[0] if self.ui_urls else "")
-        link = f'<a href="{html.escape(ui)}/#req-{rid}">Open in UI</a>' if ui else "UI not bound"
-        parts = self.command_parts(req)
-        for i, p in enumerate(parts):
-            self.notify("approval", f"<b>#{rid} · command, part {i + 1} of {len(parts)}</b>\n<pre>{html.escape(p)}</pre>")
-        run.tg_text = (f"🔔 <b>Approval needed · #{rid}</b>\n\n{desc}\n<b>Why</b> {html.escape(why)}\n\n"
-                       f"{link} · expires in {int(self.cfg.get('approval_timeout_s', 1800)) // 60} min")
-        run.tg_msg = self.notify("approval", run.tg_text,
-                                 buttons=[[("✅ Approve", f"approve:{rid}:{run.nonce}"), ("❌ Deny", f"deny:{rid}:{run.nonce}")],
-                                          [("⏸ Pause gateway", f"pause:{self.tg_nonce}")]])
+    def submit(self, argv, hints, files, cid, rec, source, nid, host, client_id=None, retry_of=None):
+        """Judge one gh call and record it: (row, "new" | "existing" | "conflict" | "full"). A repeated client request id
+        returns the request it named, if the call is the same; nothing is judged or run twice."""
+        pol = self.policy()
+        worker = self.worker_of(cid, rec)
+        op = ops.parse(argv, hints, files, pol["api_shapes"])
+        if self.gh_problem and isinstance(op, ops.Operation) and op.kind != ops.HELP:
+            op = ops.Refusal(op.name, self.gh_problem)
+        content = {"caller": cid, **(op.content() if isinstance(op, ops.Operation) else {"refused": argv})}
+        content_digest = sha256_hex(ops.canonical(content))
+        if client_id:
+            ex = self.store.by_client_id(cid, client_id)
+            if ex:
+                return ex, ("existing" if ex["content_digest"] == content_digest else "conflict")
+        outcome, why = policy.decide(op, worker, pol)
+        now = time.time()
+        version = policy.policy_version(pol)
+        base = {"created_at": now, "caller": cid, "source": source, "host": host, "hints": hints, "client_id": client_id,
+                "argv": [printable(a) for a in policy.redact(argv)], "retry_of": retry_of, "policy_version": version,
+                "stdin_len": len(files.get("-") or b""), "content_digest": content_digest, "uid": secrets.token_hex(8),
+                "nonce": secrets.token_urlsafe(8)}
+        if isinstance(op, ops.Operation) and outcome != "deny" and self.paused:
+            outcome, why = "deny", PAUSED_REASON
+            base["client_id"] = None   # a paused call may be sent again once the gate is resumed
+        if outcome == "deny":
+            name = op.name
+            rid = self.store.insert({**base, "status": "denied", "decision": "denied", "decided_by": "gate" if isinstance(op, ops.Refusal) else "policy",
+                                     "decided_at": now, "finished_at": now, "reason": why, "op": name, "kind": "deny",
+                                     "exec_argv": [], "detail": printable(" ".join(argv))[:300]})
+            if rid is None:
+                return self.store.by_client_id(cid, client_id), "existing"
+            if why != PAUSED_REASON:
+                self.notify("blocked", f"🚫 <b>Denied · #{rid}</b> · {html.escape(worker)}\n<pre>{html.escape(' '.join(base['argv'])[:500])}</pre>\n"
+                                       f"<b>Why</b> {html.escape(why)}", key="blocked:" + cid + name, min_interval=60)
+            else:
+                info = self.setting("paused_info") or {}
+                self.notify("paused", f"⏸ <b>Rejected, gateway paused · #{rid}</b> · {html.escape(worker)}\n<b>Paused by</b> "
+                                      f"{html.escape(str(info.get('by', '?')))}", key="paused", min_interval=300)
+            return self.store.get(rid), "new"
+        if outcome == "approve" and self.pending_from(cid) >= MAX_PENDING_PER_SOURCE:
+            return None, "full"
+        pre, facts = {}, {}
+        if outcome == "approve" and op.kind == ops.WRITE:
+            pre, facts, err = self.bind(op)
+            if err:
+                rid = self.store.insert({**base, "status": "denied", "decision": "denied", "decided_by": "gate", "decided_at": now,
+                                         "finished_at": now, "reason": f"the gate could not read the target on GitHub: {err}",
+                                         "op": op.name, "kind": op.kind, "repo": op.repo, "exec_argv": op.exec_argv, "detail": op.detail})
+                return self.store.get(rid) if rid else self.store.by_client_id(cid, client_id), "new"
+            if op.name == "pr merge" and pre.get("pr_head"):
+                op.exec_argv.append(f"--match-head-commit={pre['pr_head']}")
+                content = {"caller": cid, **op.content()}
+                base["content_digest"] = sha256_hex(ops.canonical(content))
+        expires = now + int(self.cfg.get("approval_timeout_s", 1800))
+        rec_ = {**base, "status": "queued" if outcome == "approve" else "approved",
+                "decision": None if outcome == "approve" else "auto", "decided_by": None if outcome == "approve" else "policy",
+                "decided_at": None if outcome == "approve" else now, "reason": why, "op": op.name, "kind": op.kind,
+                "repo": op.repo, "exec_argv": op.exec_argv, "detail": printable(op.detail)[:300],
+                "params": {**op.content(), "sensitive": op.sensitive}, "preconditions": pre, "facts": facts,
+                "expires_at": expires, "agent_text": agent_text(op, files)}
+        rec_["digest"] = request_digest(rec_)
+        stored = [(ref, meta["name"], files[meta["name"]]) for ref, meta in op.files.items()]
+        rid = self.store.insert(rec_, files=stored)
+        if rid is None:
+            ex = self.store.by_client_id(cid, client_id)
+            return ex, ("existing" if ex["content_digest"] == base["content_digest"] else "conflict")
+        row = self.store.get(rid)
+        if outcome == "approve":
+            self.ask_approval(row)
+        else:
+            threading.Thread(target=self.execute, args=(rid,), daemon=True).start()
+        return row, "new"
+
+    def operation(self, row):
+        """The typed operation a stored request names."""
+        p = row.get("params") or {}
+        return ops.Operation(row["op"], row["kind"], row.get("repo"), p.get("repos") or [], p.get("params") or {},
+                             p.get("positionals") or [], row.get("exec_argv") or [], target=p.get("target") or {},
+                             files={ref: {} for ref in p.get("files") or []}, sensitive=p.get("sensitive") or "")
+
+    def verify(self, row):
+        """The stored request still is what was judged: its content and request digests recompute."""
+        op = self.operation(row)
+        content = {"caller": row["caller"], **op.content()}
+        content["files"] = sorted((row.get("params") or {}).get("files") or [])
+        return (sha256_hex(ops.canonical(content)) == row.get("content_digest")
+                and request_digest(row) == row.get("digest"))
+
+    # -- what the gate reads from GitHub before asking: facts for the approver, preconditions for execution --
+    def github(self, path, timeout=20):
+        """GET https://api.github.com/<path> with the gate's token; parsed JSON, or LookupError."""
+        tmp = tempfile.mkdtemp(prefix="ghgate-read-")
+        try:
+            r = subprocess.run(["gh", "api", path], env=self.gh_env({}, tmp), cwd=tmp, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise LookupError(type(e).__name__) from None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if r.returncode != 0:
+            raise LookupError((r.stderr.strip() or f"gh api exited {r.returncode}")[:200])
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise LookupError("GitHub answered something that is not JSON") from None
+
+    def bind(self, op):
+        """(preconditions, facts, error) for a write about to wait for approval."""
+        try:
+            if op.target.get("pr"):
+                pr = self.github(f"repos/{op.repo}/pulls/{op.target['pr']}")
+                facts = {"pr": op.target["pr"], "title": str(pr.get("title") or "")[:200], "state": pr.get("state"),
+                         "base": pr["base"]["ref"], "head": pr["head"]["ref"], "head_sha": pr["head"]["sha"],
+                         "additions": pr.get("additions"), "deletions": pr.get("deletions"),
+                         "changed_files": pr.get("changed_files"), "author": (pr.get("user") or {}).get("login")}
+                return {"pr_head": pr["head"]["sha"]}, facts, None
+            if op.name == "pr create":
+                base = op.params.get("--base") or self.github(f"repos/{op.repo}")["default_branch"]
+                head = op.params["--head"]
+                cmp = self.github(f"repos/{op.repo}/compare/{urllib.parse.quote(base, safe='/')}...{urllib.parse.quote(head, safe='/')}")
+                commits = cmp.get("commits") or []
+                files = cmp.get("files") or []
+                facts = {"base": base, "head": head, "head_sha": commits[-1]["sha"] if commits else None,
+                         "ahead_by": cmp.get("ahead_by"), "behind_by": cmp.get("behind_by"), "changed_files": len(files),
+                         "additions": sum(f.get("additions", 0) for f in files), "deletions": sum(f.get("deletions", 0) for f in files)}
+                return ({"head_sha": facts["head_sha"]} if facts["head_sha"] else {}), facts, None
+        except (LookupError, KeyError, TypeError, IndexError) as e:
+            return None, None, str(e) or type(e).__name__
+        return {}, {}, None
+
+    def check_preconditions(self, row):
+        """(ok, why): what the approval was bound to on GitHub has not moved since."""
+        pre = row.get("preconditions") or {}
+        if not pre:
+            return True, ""
+        op = self.operation(row)
+        now, _, err = self.bind(op)
+        if err:
+            return False, f"could not re-read the target on GitHub: {err}"
+        for k, v in pre.items():
+            if (now or {}).get(k) != v:
+                return False, f"the target moved since it was judged ({k} {str(v)[:12]} -> {str((now or {}).get(k))[:12]})"
+        return True, ""
+
+    # -- waiting, streaming --
+    def follow(self, conn, rid, wait_s):
+        """Tell a caller what became of request rid: its output once it runs, or why it did not."""
         deadline = time.time() + wait_s
-        with run.lock:
-            while run.status == "pending" and time.time() < deadline:
-                run.cond.wait(timeout=min(30, max(0.1, deadline - time.time())))
-                if run.status == "pending" and time.time() < deadline:
-                    try:
-                        send_frame(conn, F_ERR, f"ghgate: #{rid} still waiting for approval ({int(deadline - time.time())}s left)\n".encode())
-                    except Exception:
-                        return
-            status = run.status
-        if status == "pending":
-            send_frame(conn, F_ERR, f"ghgate: #{rid} still pending; it will run when approved. Attach with: gh ghgate wait {rid}\n".encode())
-            send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
-            return
-        if status in ("denied", "expired", "cancelled"):
-            send_frame(conn, F_ERR, f"ghgate: #{rid} {status} by {run.decided_by}\n".encode())
-            send_frame(conn, F_EXIT, bytes([EXIT_BLOCKED]))
-            return
-        send_frame(conn, F_ERR, f"ghgate: #{rid} approved by {run.decided_by}\n".encode())
-        self.stream(conn, run)
+        last_note = time.time()
+        try:
+            while True:
+                r = self.store.get(rid, blobs=False)
+                st = r["status"]
+                run = self.get_run(rid)
+                if run:
+                    return self.stream(conn, run)
+                if st in ("done", "failed"):
+                    return self.replay(conn, self.store.get(rid))
+                if st in ("denied", "expired", "cancelled"):
+                    by = f" by {r['decided_by']}" if r.get("decided_by") else ""
+                    send_frame(conn, F_ERR, f"ghgate: #{rid} {st}{by}: {r.get('reason') or ''}\n".encode())
+                    return send_frame(conn, F_EXIT, bytes([EXIT_PAUSED if r.get("reason") == PAUSED_REASON else EXIT_BLOCKED]))
+                if st == "unknown":
+                    send_frame(conn, F_ERR, (f"ghgate: #{rid} outcome unknown: {r.get('reason') or ''}. It is not retried automatically; "
+                                             "the operator reconciles it (hive gate reconcile) or retries it\n").encode())
+                    return send_frame(conn, F_EXIT, bytes([EXIT_UNKNOWN]))
+                now = time.time()
+                if now >= deadline and st == "queued":
+                    send_frame(conn, F_ERR, f"ghgate: #{rid} still pending; it runs when approved. Attach with: gh ghgate wait {rid}\n".encode())
+                    return send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
+                if now >= deadline + 30:
+                    send_frame(conn, F_ERR, f"ghgate: #{rid} is {st}; attach with: gh ghgate wait {rid}\n".encode())
+                    return send_frame(conn, F_EXIT, bytes([EXIT_PENDING]))
+                if st == "queued" and now - last_note >= 30:
+                    last_note = now
+                    send_frame(conn, F_ERR, f"ghgate: #{rid} still waiting for approval ({int(deadline - now)}s left)\n".encode())
+                with self.changed:
+                    self.changed.wait(timeout=min(5, max(0.05, deadline - now)))
+        except (BrokenPipeError, ConnectionError, OSError):
+            return None
+
+    def replay(self, conn, r):
+        if r.get("evicted"):
+            send_frame(conn, F_ERR, b"ghgate: [stored output was evicted to keep the database under its size cap]\n")
+        for k, d in unpack_frames(r.get("output") or b""):
+            send_frame(conn, k, d)
+        if r.get("output_truncated"):
+            send_frame(conn, F_ERR, b"ghgate: [stored output was truncated]\n")
+        send_frame(conn, F_EXIT, bytes([(r.get("exit_code") or 0) & 0xFF]))
 
     def stream(self, conn, run):
         replay, q = run.attach()
@@ -1054,137 +1200,168 @@ class Gateway:
         finally:
             run.detach(q)
 
-    def command_parts(self, req):
+    # -- what the approver sees --
+    def command_parts(self, row):
         """The command in Telegram-sized pieces when it does not fit one message, else []."""
-        cmd = "gh " + " ".join(shlex.quote(a) for a in req["exec_disp"])
+        cmd = self.view(row)["cmdline"]
         return [cmd[i:i + 3000] for i in range(0, len(cmd), 3000)] if len(cmd) > 3000 else []
 
-    def describe(self, req):
-        """HTML body for Telegram: the exact (redacted) command that will run, then labelled facts."""
-        cmd = "gh " + " ".join(shlex.quote(a) for a in req["exec_disp"])
+    def describe(self, row):
+        """HTML for Telegram: the gate's own facts, then the exact command, then the agent's words, marked as such."""
+        v = self.view(row)
+        rec = self.clients.get(row.get("caller") or "") or {}
+        facts = row.get("facts") or {}
+        lines = ["<b>Gate facts</b>",
+                 f"<b>Worker</b> {html.escape(self.worker_of(row.get('caller') or '?', rec))}"
+                 + (f" · {html.escape(row['host'])}" if row.get("host") else ""),
+                 f"<b>Repo</b> {html.escape(row.get('repo') or 'none')} · <b>Op</b> {html.escape(row['op'])}"]
+        if facts.get("pr"):
+            lines.append(f"<b>PR</b> #{facts['pr']} {html.escape(facts.get('head') or '')} → {html.escape(facts.get('base') or '')} · "
+                         f"head <code>{html.escape(str(facts.get('head_sha'))[:12])}</code> · {html.escape(str(facts.get('state')))}")
+        elif facts.get("head"):
+            lines.append(f"<b>Branch</b> {html.escape(facts['head'])} → {html.escape(facts.get('base') or '')} · "
+                         f"head <code>{html.escape(str(facts.get('head_sha'))[:12])}</code> · {facts.get('ahead_by')} commits ahead")
+        if facts.get("changed_files") is not None:
+            lines.append(f"<b>Diff</b> {facts.get('changed_files')} files, +{facts.get('additions')} −{facts.get('deletions')}")
+        lines.append(f"<b>Policy</b> {html.escape(row.get('reason') or '')} · <code>{html.escape((row.get('policy_version') or '')[:12])}</code>")
+        lines.append(f"<b>Digest</b> <code>{html.escape((row.get('digest') or '')[:16])}</code>"
+                     + (f" · expires {time.strftime('%H:%M', time.localtime(row['expires_at']))}" if row.get("expires_at") else ""))
+        cmd = v["cmdline"]
         if len(cmd) > 3000:
-            # never cut a command: a flag behind a long value must stay visible, so it goes in messages of its own
             cmd = f"[{len(cmd)} characters: see the command messages right above, or the UI]"
-        lines = [f"<pre>{html.escape(cmd)}</pre>",
-                 f"<b>Repo</b> {html.escape(req['repo'] or 'unscoped')} · {html.escape(req['op'])}"]
-        if req.get("detail"):
-            lines.append(f"<b>Call</b> <code>{html.escape(req['detail'][:300])}</code>")
-        src = html.escape(req["host"] or "?")
-        if req["source"] not in ("?", ""):
-            src += f" · {html.escape(req['source'])}"
-        if req["hints"].get("branch"):
-            src += f" · {html.escape(req['hints']['branch'])}"
-        lines.append(f"<b>From</b> {src}")
-        if req.get("stdin"):
-            digest = hashlib.sha256(req["stdin"]).hexdigest()[:16]
-            if req.get("stdin_sensitive"):
-                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B, secret, not shown · sha256 {digest}")
-            else:
-                preview = printable(req["stdin"][:300].decode("utf-8", "replace"))
-                lines.append(f"<b>Stdin</b> {len(req['stdin'])} B · sha256 {digest}\n<pre>{html.escape(preview)}{'…' if len(req['stdin']) > 300 else ''}</pre>")
+        lines.append(f"<b>Command</b>\n<pre>{html.escape(cmd)}</pre>")
+        texts = row.get("agent_text") or []
+        if texts:
+            body = "\n".join(f"{t['label']}: {t['text']}" for t in texts)
+            lines.append("<b>Agent text</b> <i>(written by the agent, not checked by the gate)</i>\n"
+                         f"<blockquote>{html.escape(printable(body)[:900])}{'…' if len(body) > 900 else ''}</blockquote>")
         return "\n".join(lines)
+
+    def ask_approval(self, row):
+        rid = row["id"]
+        ui = next((u for u in self.ui_urls if "[" not in u), self.ui_urls[0] if self.ui_urls else "")
+        link = f'<a href="{html.escape(ui)}/#req-{rid}">Open in UI</a>' if ui else "UI not bound"
+        parts = self.command_parts(row)
+        for i, p in enumerate(parts):
+            self.notify("approval", f"<b>#{rid} · command, part {i + 1} of {len(parts)}</b>\n<pre>{html.escape(p)}</pre>")
+        text = f"🔔 <b>Approval needed · #{rid}</b>\n\n{self.describe(row)}\n\n{link}"
+        mid = self.notify("approval", text, buttons=[[("✅ Approve", f"approve:{rid}:{row['nonce']}"), ("❌ Deny", f"deny:{rid}:{row['nonce']}")],
+                                                     [("⏸ Pause gateway", f"pause:{self.tg_nonce}")]])
+        if mid:
+            self.tg_msgs[rid] = (mid, text)
 
     # -- decisions --
     def get_run(self, rid):
         with self.runs_lock:
             return self.runs.get(rid)
 
-    def approve(self, rid, by, from_ip=None):
-        run = self.get_run(rid)
-        if not run:
-            return False, "not an active request"
+    def approve(self, rid, by, from_ip=None, digest=None):
+        r = self.store.get(rid, blobs=False)
+        if not r:
+            return False, "no such request"
+        if r["status"] != "queued":
+            return False, f"request is {r['status']}"
         if from_ip and not self.cfg.get("allow_self_approval"):
-            if from_ip == run.req["source"] or self.node_of(from_ip) == self.node_of(run.req["source"]):
-                return False, "self-approval from the requesting host is not allowed"
-        # what was true at submission may not be any more
+            caller_nodes = (self.clients.get(r.get("caller") or "") or {}).get("nodes") or []
+            if from_ip == r.get("source") or self.node_of(from_ip) in caller_nodes or self.node_of(from_ip) == self.node_of(r.get("source") or ""):
+                return False, "self-approval from the requesting node is not allowed"
+        if digest is not None and not (len(digest) >= 8 and (r.get("digest") or "").startswith(digest)):
+            return False, "the digest does not match the request (it changed, or the approval is for another request)"
         if self.paused:
             return False, "the gateway is paused; resume it before approving"
-        if time.time() - run.created > int(self.cfg.get("approval_timeout_s", 1800)):
+        if time.time() > (r.get("expires_at") or 0):
+            self.expire(rid, "approval window passed")
             return False, "the request has expired"
-        if (self.clients.get(run.req.get("caller") or "") or {}).get("status") != "allowed":
+        if (self.clients.get(r.get("caller") or "") or {}).get("status") != "allowed":
             return False, "the requesting caller is no longer allowed"
-        c = policy.Classification(run.req["kind"], run.req["op"], repo=run.req.get("repo"),
-                                  repos=run.req.get("repos") or [], sensitive=run.req.get("sensitive") or "")
-        verdict, why = policy.decide(c, self.policy())
-        if verdict == "blocked":
-            return False, f"the policy now blocks it: {why}"
-        with run.lock:
-            if run.status != "pending":
-                return False, f"request is {run.status}"
-            run.status = "running"
-            run.decision = "approved"
-            run.decided_by = by
-            run.cond.notify_all()
-        self.update_request(rid, status="running", decision="approved", decided_by=by, decided_at=time.time())
+        if not self.verify(r):
+            log(f"#{rid} failed its integrity check; not approving")
+            return False, "the stored request does not match its digest"
+        rec = self.clients.get(r["caller"]) or {}
+        verdict, why = policy.decide(self.operation(r), self.worker_of(r["caller"], rec), self.policy())
+        if verdict == "deny":
+            return False, f"the policy now denies it: {why}"
+        ok, why = self.check_preconditions(r)
+        if not ok:
+            self.expire(rid, why)
+            return False, f"expired: {why}"
+        if not self.transition(rid, "queued", "approved", decision="approved", decided_by=by, decided_at=time.time(),
+                               approved_digest=r["digest"]):
+            return False, f"request is {self.store.get(rid, blobs=False)['status']}"
         log(f"#{rid} approved by {by}")
-        threading.Thread(target=self.execute, args=(run,), daemon=True).start()
-        self.tg_update(run, f"✅ <b>Approved</b> by {html.escape(by)}")
+        threading.Thread(target=self.execute, args=(rid,), daemon=True).start()
+        self.tg_update(rid, f"✅ <b>Approved</b> by {html.escape(by)}")
         return True, "approved"
 
     def deny(self, rid, by, reason=""):
-        run = self.get_run(rid)
-        if not run:
-            return False, "not an active request"
-        with run.lock:
-            if run.status != "pending":
-                return False, f"request is {run.status}"
-            run.status = "denied"
-            run.decision = "denied"
-            run.decided_by = by
-            run.cond.notify_all()
-        self.update_request(rid, status="denied", decision="denied", decided_by=by, decided_at=time.time(),
-                            finished_at=time.time(), reason=reason or "denied")
-        with self.runs_lock:
-            self.runs.pop(rid, None)
+        if not self.transition(rid, "queued", "denied", decision="denied", decided_by=by, decided_at=time.time(),
+                               finished_at=time.time(), reason=reason or "denied by the operator"):
+            r = self.store.get(rid, blobs=False)
+            return False, f"request is {r['status']}" if r else "no such request"
         log(f"#{rid} denied by {by}")
-        self.tg_update(run, f"❌ <b>Denied</b> by {html.escape(by)}" + (f" · {html.escape(reason)}" if reason else ""))
+        self.tg_update(rid, f"❌ <b>Denied</b> by {html.escape(by)}" + (f" · {html.escape(reason)}" if reason else ""))
         return True, "denied"
 
     def cancel(self, rid, by, caller=None, reason=""):
-        run = self.get_run(rid)
-        if not run:
-            return False, "not an active request"
-        if caller is not None and run.req.get("caller") != caller:
+        r = self.store.get(rid, blobs=False)
+        if not r:
+            return False, "no such request"
+        if caller is not None and r.get("caller") != caller:
             return False, "not your request"
-        with run.lock:
-            if run.status != "pending":
-                return False, f"request is {run.status}"
-            run.status = "cancelled"
-            run.decision = "cancelled"
-            run.decided_by = by
-            run.cond.notify_all()
-        self.update_request(rid, status="cancelled", decision="cancelled", decided_by=by,
-                            decided_at=time.time(), finished_at=time.time(), reason=reason or "cancelled")
-        with self.runs_lock:
-            self.runs.pop(rid, None)
-        self.tg_update(run, f"↩️ <b>Cancelled</b> by {html.escape(by)}")
+        if not self.transition(rid, ("queued", "approved"), "cancelled", decision="cancelled", decided_by=by,
+                               decided_at=time.time(), finished_at=time.time(), reason=reason or "cancelled"):
+            return False, f"request is {self.store.get(rid, blobs=False)['status']}"
+        self.tg_update(rid, f"↩️ <b>Cancelled</b> by {html.escape(by)}" + (f" · {html.escape(reason)}" if reason else ""))
         return True, "cancelled"
+
+    def expire(self, rid, why):
+        if self.transition(rid, ("queued", "approved"), "expired", decision="expired", decided_by="gate",
+                           decided_at=time.time(), finished_at=time.time(), reason=why):
+            self.tg_update(rid, f"⌛ <b>Expired</b>: {html.escape(why)}")
+            return True
+        return False
+
+    def reconcile(self, rid, outcome, by, note=""):
+        """The operator checked GitHub and says what became of an unknown request."""
+        if outcome not in ("done", "failed"):
+            return False, "outcome is done or failed"
+        if not self.transition(rid, "unknown", outcome, reason=f"reconciled by {by}" + (f": {note}" if note else "")):
+            r = self.store.get(rid, blobs=False)
+            return False, f"request is {r['status']}" if r else "no such request"
+        log(f"#{rid} reconciled as {outcome} by {by}")
+        return True, f"#{rid} is now {outcome}"
+
+    def retry(self, rid, by):
+        """A new request with the same call as an unknown or failed one, judged afresh; returns its id."""
+        r = self.store.get(rid)
+        if not r:
+            return False, "no such request"
+        if r["status"] not in ("unknown", "failed"):
+            return False, f"only unknown or failed requests are retried (this one is {r['status']})"
+        rec = self.clients.get(r["caller"]) or {}
+        if rec.get("status") != "allowed":
+            return False, "the caller is not allowed any more"
+        files = {ref: data for ref, (_, data) in self.store.files(rid).items()}
+        argv = [a for a in r["exec_argv"] if not a.startswith("--match-head-commit=")]
+        row, _ = self.submit(argv, r.get("hints") or {}, files, r["caller"], rec, r.get("source") or "?", "", r.get("host") or "",
+                             retry_of=rid)
+        log(f"#{rid} retried by {by} as #{row['id']} ({row['status']})")
+        return True, f"retried as #{row['id']} ({row['status']})"
+
+    def expire_due(self):
+        now = time.time()
+        for rid in self.store.ids_in("queued"):
+            r = self.store.get(rid, blobs=False)
+            if r and (r.get("expires_at") or 0) < now:
+                if self.expire(rid, "no decision before the approval window closed") and rid not in self.tg_msgs:
+                    self.notify("expired", f"⌛ <b>Expired · #{rid}</b>\n\n{self.describe(r)}")
 
     def expire_loop(self):
         last_prune = 0
         while True:
             time.sleep(15)
-            timeout = self.cfg.get("approval_timeout_s", 1800)
-            with self.runs_lock:
-                runs = list(self.runs.values())
-            for run in runs:
-                with run.lock:
-                    old = run.status == "pending" and time.time() - run.created > timeout
-                    if old:
-                        run.status = "expired"
-                        run.decision = "expired"
-                        run.decided_by = "timeout"
-                        run.cond.notify_all()
-                if old:
-                    self.update_request(run.id, status="expired", decision="expired", decided_by="timeout",
-                                        decided_at=time.time(), finished_at=time.time())
-                    with self.runs_lock:
-                        self.runs.pop(run.id, None)
-                    if run.tg_msg:
-                        self.tg_update(run, "⌛ <b>Expired</b> without a decision")
-                    else:
-                        self.notify("expired", f"⌛ <b>Expired · #{run.id}</b>\n\n{self.describe(run.req)}")
             now = time.time()
+            self.expire_due()
             for tok, s in list(self.sessions.items()):
                 if s["exp"] < now:
                     self.sessions.pop(tok, None)
@@ -1204,6 +1381,7 @@ class Gateway:
             "GH_PAGER": "cat",
             "PAGER": "cat",
             "GH_NO_UPDATE_NOTIFIER": "1",
+            "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
             "GH_PROMPT_DISABLED": "1",
             "GH_EDITOR": "/bin/false",
             "EDITOR": "/bin/false",
@@ -1226,32 +1404,40 @@ class Gateway:
             env["NO_COLOR"] = "1"
         return env
 
-    def execute(self, run):
-        req = run.req
-        rid = run.id
+    def execute(self, rid):
+        """Run an approved request: re-check its preconditions and digest, then gh with the argv that was judged."""
+        r = self.store.get(rid)
+        if not r or r["status"] != "approved":
+            return
+        if not self.verify(r) or (r.get("decision") == "approved" and r.get("approved_digest") != r.get("digest")):
+            log(f"#{rid} failed its integrity check before running")
+            self.transition(rid, "approved", "cancelled", finished_at=time.time(), reason="integrity check failed: the stored request changed")
+            return
+        ok, why = self.check_preconditions(r)
+        if not ok:
+            self.expire(rid, why)
+            return
+        run = Run(rid)
+        with self.runs_lock:
+            self.runs[rid] = run
         start = time.time()
         tmp = None
         try:
+            if not self.transition(rid, "approved", "executing"):
+                return
             tmp = tempfile.mkdtemp(prefix=f"ghgate-{rid}-")
             os.chmod(tmp, 0o700)
-            hints = req["hints"]
-            # gh resolves the repository from this remote when argv names none, so it is the one the policy
-            # judged, never the client's hint on its own
-            repo = policy._norm_repo(req["repo"]) if req.get("repo") else None
-            branch = hints.get("branch") if hints.get("branch") and policy.BRANCH_RE.match(hints["branch"]) else None
+            hints = r.get("hints") or {}
+            # gh resolves the repository from this remote when argv names none; it is the one the policy judged
+            repo = r.get("repo")
+            branch = hints.get("branch") if hints.get("branch") and ops.BRANCH_RE.match(hints["branch"]) else None
             git_env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
             if repo:
                 subprocess.run(["git", "init", "-q", "-b", branch or "main", tmp], env=git_env, check=True, capture_output=True)
                 subprocess.run(["git", "-C", tmp, "remote", "add", "origin", f"https://github.com/{repo}.git"], env=git_env, check=True, capture_output=True)
-            ferr = policy.check_files(req["exec_argv"], tmp)
-            if ferr:
-                run.emit(F_ERR, f"ghgate: {ferr}\n".encode())
-                self._finish(run, EXIT_BLOCKED, start, "file argument")
-                return
-            proc = subprocess.Popen(["gh", *req["exec_argv"]], cwd=tmp, env=self.gh_env(hints, tmp),
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    start_new_session=True)
-            run.proc = proc
+            argv = materialize(r["exec_argv"], self.store.files(rid), tmp)
+            proc = subprocess.Popen(["gh", *argv], cwd=tmp, env=self.gh_env(hints, tmp), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
             def pump(stream, kind):
                 try:
@@ -1267,19 +1453,11 @@ class Gateway:
             t2 = threading.Thread(target=pump, args=(proc.stderr, F_ERR), daemon=True)
             t1.start()
             t2.start()
-            def feed():
-                # on its own thread: a command that never reads a large stdin must not stop the timeout below
-                try:
-                    if req["stdin"]:
-                        proc.stdin.write(req["stdin"])
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    pass
-
-            threading.Thread(target=feed, daemon=True).start()
+            timed_out = False
             try:
                 code = proc.wait(timeout=EXEC_TIMEOUT)
             except subprocess.TimeoutExpired:
+                timed_out = True
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
@@ -1290,25 +1468,41 @@ class Gateway:
                 code = 128 - code   # killed by a signal: the shell convention, and a byte
             t1.join(5)
             t2.join(5)
-            self._finish(run, code, start, "")
+            err = b"".join(d for k, d in run.frames if k == F_ERR).decode("utf-8", "replace")
+            if code == 0:
+                state, note = "done", ""
+            elif r["kind"] == ops.WRITE and (timed_out or UNKNOWN_RE.search(err)):
+                state, note = "unknown", "GitHub may or may not have applied it (timeout or network error)"
+            else:
+                state, note = "failed", ""
+            self._finish(rid, run, state, code, start, note)
         except Exception as e:
             run.emit(F_ERR, f"ghgate: execution failed: {e}\n".encode())
-            self._finish(run, 70, start, str(e))
+            self._finish(rid, run, "failed", 70, start, f"execution failed: {e}")
         finally:
+            with self.runs_lock:
+                self.runs.pop(rid, None)
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
 
-    def _finish(self, run, code, start, note):
+    def _finish(self, rid, run, state, code, start, note):
+        fields = {"exit_code": code, "finished_at": time.time(), "output": zpack(run.packed_output()), "output_truncated": int(run.truncated)}
+        if note:
+            fields["reason"] = note
+        self.transition(rid, "executing", state, **fields)
         run.finish(code)
-        self.update_request(run.id, status="done", exit_code=code, finished_at=time.time(),
-                            output=zpack(run.packed_output()), output_truncated=int(run.truncated), enc=1)
-        with self.runs_lock:
-            self.runs.pop(run.id, None)
-        log(f"#{run.id} {run.req['op']} {run.req['repo'] or '-'} exit={code} {time.time() - start:.1f}s {run.decision}")
-        if run.decision == "approved":
-            icon = "✅" if code == 0 else "⚠️"
-            head = f"{icon} <b>{'Done' if code == 0 else 'Failed'} · #{run.id}</b> · {html.escape(run.req['op'])} · exit {code} · {time.time() - start:.1f} s"
-            self.notify("done", f"{head}\n{output_summary(run.frames, code)}", reply_to=run.tg_msg)
+        r = self.store.get(rid, blobs=False)
+        log(f"#{rid} {r['op']} {r.get('repo') or '-'} {state} exit={code} {time.time() - start:.1f}s {r.get('decision')}")
+        self.on_finished(r)
+        if r.get("decision") == "approved" or state == "unknown":
+            icon = {"done": "✅", "failed": "⚠️", "unknown": "❓"}[state]
+            head = f"{icon} <b>{state.capitalize()} · #{rid}</b> · {html.escape(r['op'])} · exit {code} · {time.time() - start:.1f} s"
+            body = output_summary(run.frames, code) + (f"\n{html.escape(note)}" if note else "")
+            self.notify("done", f"{head}\n{body}", reply_to=(self.tg_msgs.get(rid) or (None,))[0])
+
+    def on_finished(self, row):
+        """Hook for what follows an execution (receipts)."""
+        return None
 
     # -- agent notifications (alertme / promptme on workers) --
     def notify_text(self, cid, rec, msg, prompt):
@@ -1412,69 +1606,35 @@ class Gateway:
         sub = args[0] if args else "status"
         if sub == "status":
             info = self.setting("paused_info") or {}
-            pend = [r for r in self.rows(100, "pending") if self.owns(caller, r)]
+            pend = self.rows(100, ("queued", "approved", "executing"), caller)
             out(f"gateway: {'PAUSED' if self.paused else 'active'}" + (f" (by {info.get('by')} {info.get('reason','')})" if self.paused else "") + "\n")
-            out(f"account: {self.account or '?'}\npending: {len(pend)}\nui: {' '.join(self.ui_urls)}\n")
-            pol = self.policy()
-            out(f"default: reads={pol['default']['reads']} writes={pol['default']['writes']}; unscoped: reads={pol['unscoped']['reads']} writes={pol['unscoped']['writes']}\n")
-            for name, m in sorted(pol["repos"].items()):
-                out(f"  {name}: reads={m['reads']} writes={m['writes']}\n")
+            out(f"caller: {caller}\naccount: {self.account or '?'}\nopen requests: {len(pend)}\nui: {' '.join(self.ui_urls)}\n")
             for r in pend:
-                out(f"  #{r['id']} pending: {r['cmdline']}\n")
+                out(f"  #{r['id']} {r['status']}: {r['cmdline']}\n")
             return done()
         if sub == "list":
             n = min(int(args[1]), 500) if len(args) > 1 and args[1].isdecimal() and args[1].isascii() and len(args[1]) <= 4 else 20
-            for r in reversed([r for r in self.rows(1000) if self.owns(caller, r)][:n]):
+            for r in reversed(self.rows(n, None, caller)):
                 ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
                 ec = "" if r["exit_code"] is None else f" exit={r['exit_code']}"
-                out(f"#{r['id']:<5} {ts} {r['status']:<9} {r['decision'] or '':<9}{ec:<9} {r['repo'] or '-':<32} {r['cmdline'][:100]}\n")
+                out(f"#{r['id']:<5} {ts} {r['status']:<9}{ec:<9} {r['repo'] or '-':<32} {r['cmdline'][:100]}\n")
             return done()
-        if sub in ("wait", "show", "cancel") and len(args) > 1 and args[1].isdigit():
+        if sub in ("wait", "show", "cancel") and len(args) > 1 and args[1].isdecimal() and args[1].isascii() and len(args[1]) <= 12:
             rid = int(args[1])
+            r = self.store.get(rid, blobs=False)
+            if not r or not self.owns(caller, r):
+                send_frame(conn, F_ERR, f"ghgate: no request #{rid} of yours\n".encode())
+                return done(1)
             if sub == "cancel":
                 ok, why = self.cancel(rid, caller, caller=caller)
                 send_frame(conn, F_ERR, f"ghgate: #{rid}: {why}\n".encode())
                 return done(0 if ok else 1)
-            run = self.get_run(rid)
-            if run and run.req.get("caller") != caller:
-                send_frame(conn, F_ERR, f"ghgate: #{rid} is not your request\n".encode())
-                return done(EXIT_BLOCKED)
-            if sub == "show" or (sub == "wait" and run is None):
-                r = self.row(rid)
-                if not r or not self.owns(caller, r):
-                    send_frame(conn, F_ERR, f"ghgate: no request #{rid} of yours\n".encode())
-                    return done(1)
-                if sub == "show":
-                    out(f"#{r['id']} {r['status']} decision={r['decision']} by={r['decided_by']} op={r['op']} repo={r['repo']} exit={r['exit_code']}\n{r['reason'] or ''}\n$ gh {' '.join(shlex.quote(a) for a in json.loads(r['exec_argv'] or r['argv']))}\n")
-                    return done()
-                if r["status"] != "done":
-                    send_frame(conn, F_ERR, f"ghgate: #{rid} is {r['status']} ({r['reason'] or r['decided_by'] or ''})\n".encode())
-                    return done(EXIT_BLOCKED)
-                if r.get("evicted"):
-                    send_frame(conn, F_ERR, b"ghgate: [stored output was evicted to keep the database under its size cap]\n")
-                buf = r["output"] or b""
-                off = 0
-                while off + 5 <= len(buf):
-                    k, n = struct.unpack("!BI", buf[off:off + 5])
-                    send_frame(conn, k, buf[off + 5:off + 5 + n])
-                    off += 5 + n
-                if r["output_truncated"]:
-                    send_frame(conn, F_ERR, b"ghgate: [stored output was truncated]\n")
-                return done((r["exit_code"] or 0) & 0xFF)
-            # wait on an active run
-            deadline = time.time() + 3600
-            with run.lock:
-                while run.status == "pending" and time.time() < deadline:
-                    send_frame(conn, F_ERR, f"ghgate: #{rid} waiting for approval\n".encode())
-                    run.cond.wait(timeout=30)
-                status = run.status
-            if status in ("denied", "expired", "cancelled"):
-                send_frame(conn, F_ERR, f"ghgate: #{rid} {status} by {run.decided_by}\n".encode())
-                return done(EXIT_BLOCKED)
-            if status == "pending":
-                send_frame(conn, F_ERR, f"ghgate: #{rid} still pending\n".encode())
-                return done(EXIT_PENDING)
-            return self.stream(conn, run)
+            if sub == "show":
+                v = self.view(r)
+                out(f"#{r['id']} {r['status']} decided_by={r.get('decided_by')} op={r['op']} repo={r.get('repo')} exit={r.get('exit_code')}\n"
+                    f"digest={r.get('digest') or '-'}\n{r.get('reason') or ''}\n$ {v['cmdline']}\n")
+                return done()
+            return self.follow(conn, rid, 3600)
         out("usage: gh ghgate status | list [n] | wait <id> | show <id> | cancel <id>\n")
         return done(64)
 
@@ -1536,19 +1696,23 @@ class Gateway:
         except Exception:
             return None
 
-    def tg_update(self, run, line):
+    def tg_update(self, rid, line):
         """Record a decision on the request's own Telegram message: buttons gone, outcome appended."""
         tg = self.cfg.get("telegram") or {}
-        if not run.tg_msg or not tg.get("chat_id"):
+        entry = self.tg_msgs.get(rid)
+        if not tg.get("chat_id") or not tg.get("bot_token"):
             return
+        if not entry:
+            threading.Thread(target=self.notify, args=("approval", f"#{rid} · {line}"), daemon=True).start()
+            return
+        mid, text = entry
 
         def work():
-            text = (run.tg_text or f"#{run.id}").split("\n\n<a href=")[0] + "\n\n" + line
-            res = self.tg_api("editMessageText", chat_id=tg["chat_id"], message_id=run.tg_msg, text=text,
+            new = text.split("\n\n<a href=")[0] + "\n\n" + line
+            res = self.tg_api("editMessageText", chat_id=tg["chat_id"], message_id=mid, text=new,
                               parse_mode="HTML", disable_web_page_preview=True, reply_markup={"inline_keyboard": []})
             if not res or not res.get("ok"):
-                self.tg_api("sendMessage", chat_id=tg["chat_id"], text=f"#{run.id} · {line}", parse_mode="HTML",
-                            reply_to_message_id=run.tg_msg)
+                self.tg_api("sendMessage", chat_id=tg["chat_id"], text=f"#{rid} · {line}", parse_mode="HTML", reply_to_message_id=mid)
         threading.Thread(target=work, daemon=True).start()
 
     def tg_client_update(self, nid, line):
@@ -1585,14 +1749,14 @@ class Gateway:
                 log(f"telegram: client button nonce mismatch from {by}")
                 return False, "button does not match a waiting node (stale, forged or already answered)"
             return self.decide_client(nid, parts[0] == "allowclient", by)
-        if parts[0] in ("approve", "deny") and len(parts) == 3 and parts[1].isdigit():
-            run = self.get_run(int(parts[1]))
-            if not run:
-                return False, "not an active request"
-            if not hmac.compare_digest(run.nonce, parts[2]):
+        if parts[0] in ("approve", "deny") and len(parts) == 3 and parts[1].isdecimal() and len(parts[1]) <= 12:
+            r = self.store.get(int(parts[1]), blobs=False)
+            if not r or not r.get("nonce"):
+                return False, "no such request"
+            if not hmac.compare_digest(r["nonce"], parts[2]):
                 log(f"telegram: button nonce mismatch for #{parts[1]} from {by}")
                 return False, "button does not match the request (stale or forged)"
-            return self.approve(run.id, by) if parts[0] == "approve" else self.deny(run.id, by)
+            return self.approve(r["id"], by) if parts[0] == "approve" else self.deny(r["id"], by)
         if parts[0] in ("pause", "resume"):
             if len(parts) != 2 or not hmac.compare_digest(self.tg_nonce, parts[1]):
                 return False, "button expired (daemon restarted); use ghgatectl"
@@ -1666,17 +1830,17 @@ class Gateway:
         op = cmd.get("op")
         if op == "status":
             info = self.setting("paused_info") or {}
-            return {"paused": self.paused, "paused_info": info, "account": self.account,
-                    "pending": self.rows(100, "pending"), "ui": self.ui_urls,
+            return {"paused": self.paused, "paused_info": info, "account": self.account, "gh_problem": self.gh_problem,
+                    "pending": self.rows(100, "queued"), "unknown": self.rows(100, "unknown"), "ui": self.ui_urls,
                     "clients": self.clients_view(), "db_bytes": self.db_size(),
-                    "db_cap_mb": float(self.cfg.get("max_db_mb") or 0)}
+                    "db_cap_mb": float(self.cfg.get("max_db_mb") or 0), "policy_version": policy.policy_version(self.policy())}
         if op == "pending":
-            return {"pending": self.rows(100, "pending")}
+            return {"pending": self.rows(100, "queued")}
         if op == "history":
             return {"rows": self.rows(min(int(cmd.get("n", 50)), 1000))}
         if op == "calls":
             status = str(cmd.get("status") or "")
-            if status and status not in ("done", "pending", "running", "blocked", "denied", "expired", "cancelled", "paused"):
+            if status and status not in STATES:
                 return {"error": "bad status"}
             try:
                 offset, limit = max(0, int(cmd.get("offset") or 0)), max(1, min(int(cmd.get("limit") or 50), 100))
@@ -1687,24 +1851,31 @@ class Gateway:
             r = self.row(int(cmd["id"]))
             if not r:
                 return {"error": "no such request"}
-            out = b"".join(self._unpack(r.get("output") or b""))
-            r["output_text"] = out.decode("utf-8", "replace")
-            r["stdin_text"] = (r.get("stdin") or b"").decode("utf-8", "replace") if r.get("stdin") else ("[secret, not stored]" if r.get("stdin_len") else "")
-            if r.get("evicted"):
-                r["output_text"] = "[evicted to keep the database under its size cap]"
-                r["stdin_text"] = "[evicted to keep the database under its size cap]" if r.get("stdin_len") else ""
-            r.pop("output", None)
-            r.pop("stdin", None)
-            return {"request": r}
+            out = b"".join(d for _, d in unpack_frames(r.get("output") or b""))
+            v = self.view(r)
+            v["output_text"] = "[evicted to keep the database under its size cap]" if r.get("evicted") else out.decode("utf-8", "replace")
+            v["inputs"] = [{"ref": ref, "name": name, "size": len(data)} for ref, (name, data) in self.store.files(r["id"]).items()]
+            return {"request": v}
         if op == "approve":
-            ok, why = self.approve(int(cmd["id"]), cmd.get("by", by), cmd.get("from_ip"))
+            ok, why = self.approve(int(cmd["id"]), cmd.get("by", by), cmd.get("from_ip"), cmd.get("digest"))
             return {"ok": ok, "msg": why}
         if op == "deny":
             ok, why = self.deny(int(cmd["id"]), cmd.get("by", by), cmd.get("reason", ""))
             return {"ok": ok, "msg": why}
         if op == "cancel":
-            ok, why = self.cancel(int(cmd["id"]), cmd.get("by", by))
+            ok, why = self.cancel(int(cmd["id"]), cmd.get("by", by), reason=cmd.get("reason", ""))
             return {"ok": ok, "msg": why}
+        if op == "reconcile":
+            ok, why = self.reconcile(int(cmd["id"]), str(cmd.get("outcome") or ""), cmd.get("by", by), str(cmd.get("note") or "")[:300])
+            return {"ok": ok, "msg": why}
+        if op == "retry":
+            ok, why = self.retry(int(cmd["id"]), cmd.get("by", by))
+            return {"ok": ok, "msg": why}
+        if op in ("suspend", "unsuspend"):
+            ok, why = (self.suspend if op == "suspend" else self.unsuspend)(str(cmd.get("name") or ""), cmd.get("by", by))
+            return {"ok": ok, "msg": why, "suspended": self.suspended_addresses()}
+        if op == "suspended":
+            return {"suspended": self.suspended_addresses()}
         if op == "pause":
             self.set_paused(True, cmd.get("by", by), cmd.get("reason", ""))
             self.notify("pause", f"⏸ <b>Gateway paused</b>\n<b>By</b> {html.escape(cmd.get('by', by))}"
@@ -1765,14 +1936,6 @@ class Gateway:
             self.cfg = load_config()
             return {"ok": True}
         return {"error": f"unknown op {op}"}
-
-    @staticmethod
-    def _unpack(buf):
-        off = 0
-        while off + 5 <= len(buf):
-            k, n = struct.unpack("!BI", buf[off:off + 5])
-            yield buf[off + 5:off + 5 + n]
-            off += 5 + n
 
     # -- servers --
     def serve_unix(self, path, handler, mode, gid=None):
@@ -1854,6 +2017,20 @@ class Gateway:
             self.account = f"(error: {e})"
         log(f"gh account: {self.account}")
 
+    def check_gh(self):
+        """Refuse every gh operation when the installed gh is not the release family the operation tables were checked against."""
+        try:
+            out = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=10, env={"PATH": "/usr/local/bin:/usr/bin:/bin"}).stdout
+            m = re.search(r"gh version (\d+)\.(\d+)\.(\d+)", out)
+            ver = ".".join(m.groups()) if m else "?"
+        except (OSError, subprocess.TimeoutExpired):
+            ver = "?"
+        family = ".".join(ver.split(".")[:2])
+        self.gh_problem = None if family == ops.GH_VERSION else (
+            f"gh {ver} on the gate is not the pinned {ops.GH_VERSION} release; check gate/ops.py against it "
+            "(gate/check_gh_flags.py) and move GH_VERSION")
+        log(f"gh {ver}" + (f": {self.gh_problem}" if self.gh_problem else " (pinned release)"))
+
     def run(self):
         import grp
         try:
@@ -1865,6 +2042,8 @@ class Gateway:
         threading.Thread(target=self.expire_loop, daemon=True).start()
         threading.Thread(target=self.tg_poll_loop, daemon=True).start()
         threading.Thread(target=self.fetch_account, daemon=True).start()
+        self.check_gh()
+        self.write_suspended()
         self.serve_http()
         while True:
             time.sleep(3600)
@@ -1977,9 +2156,10 @@ class UIHandler(BaseHTTPRequestHandler):
                 return self._json(200, {"auth": "required"})
             info = self.gw.setting("paused_info") or {}
             me = self.gw.node_of(self.client_ip())
-            pending = self.gw.rows(100, "pending")
+            pending = self.gw.rows(100, "queued")
             for r in pending:
-                r["self"] = self.gw.node_of(r["source"]) == me
+                nodes = (self.gw.clients.get(r.get("caller") or "") or {}).get("nodes") or []
+                r["self"] = me in nodes or self.gw.node_of(r.get("source") or "") == me
             return self._json(200, {
                 "auth": "ok", "me": self.client_ip(), "paused": self.gw.paused, "paused_info": info,
                 "account": self.gw.account, "pending": pending,
@@ -2083,7 +2263,8 @@ class UIHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return self._json(400, {"error": "bad id"})
         if path == "/api/approve":
-            return self._json(200, self.gw.admin({"op": "approve", "id": rid, "by": by, "from_ip": ip}))
+            digest = str(body.get("digest") or "")[:64]
+            return self._json(200, self.gw.admin({"op": "approve", "id": rid, "by": by, "from_ip": ip, "digest": digest}))
         if path == "/api/deny":
             return self._json(200, self.gw.admin({"op": "deny", "id": rid, "by": by, "reason": str(body.get("reason", ""))[:200]}))
         if path == "/api/cancel":

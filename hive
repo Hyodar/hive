@@ -32,6 +32,7 @@ Gate (from the manager):
   gate status | callers | log [n]   state, workers known to the gate, recent requests
   gate allow|deny <worker>          answer a held worker or block one
   gate approve|reject <id>          answer a pending request
+  gate reconcile|retry <id>         settle or resend a request whose outcome is unknown
   gate policy [...]                 show or change the policy
 
 Workers:
@@ -39,6 +40,8 @@ Workers:
   worker add <name> [--host <host>] register a worker without setup
   worker ls | rm <name>             list or remove (rm also revokes it on the gate)
   worker enroll <name>              (re)enroll the worker's caller key with the gate
+  worker suspend|resume <name>      contain a worker or undo it
+  worker egress <name>              push the egress allowlist and load the filter
   worker set quick-ssh --name <n>   set up passwordless ssh to a worker
   worker ssh <name>                 ssh into a worker
 

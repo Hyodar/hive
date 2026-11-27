@@ -16,7 +16,7 @@ import struct
 import sys
 
 SOCK = "/run/ghgate/client.sock"
-MAX_STDIN = 8 * 1024 * 1024
+MAX_STDIN = 16 * 1024 * 1024   # a bundle of files and stdin, base64 in JSON
 STDIN_DEADLINE_S = 300   # a client that never closes stdin may not hold a relay process forever
 
 
@@ -67,7 +67,7 @@ def main():
         data = sys.stdin.buffer.read(MAX_STDIN + 1)
         signal.alarm(0)
         if len(data) > MAX_STDIN:
-            die("stdin larger than 8 MiB", 65)
+            die("stdin larger than 16 MiB", 65)
         req["stdin"] = base64.b64encode(data).decode()
     else:
         req["stdin"] = None

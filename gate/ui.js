@@ -4,13 +4,13 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const PAGE = document.body.dataset.page || 'home';
 const MODES = ['auto','approve','deny'];
-const STATUSES = ['all','done','pending','running','blocked','denied','expired','cancelled','paused'];
-const TONE = {done:'ok', allowed:'ok', pending:'warn', running:'warn', blocked:'bad', denied:'bad', expired:'bad', paused:'bad'};
+const STATUSES = ['all','queued','approved','executing','done','failed','unknown','denied','expired','cancelled'];
+const TONE = {done:'ok', allowed:'ok', queued:'warn', approved:'warn', executing:'warn', pending:'warn', failed:'bad', unknown:'bad',
+  denied:'bad', expired:'bad', revoked:'bad', suspended:'bad'};
 const LIMIT = 50;
 let state = null, skew = 0, policyDirty = false, authed = false;
 let lastPendKey = '', lastHistKey = '', lastPolKey = '', lastCliKey = '';
 const openOut = new Map();  // request id -> loaded request; survives the 3 s refresh
-const stdinCache = new Map();  // request id -> stdin text of a pending card
 const calls = {q: '', status: 'all', repo: '', offset: 0, total: 0, rows: [], loaded: false};
 
 /* shared chrome: header, status strip, login/setup forms, toast */
@@ -78,12 +78,11 @@ const badge = (text, tone) => `<span class="badge ${tone || ''}">${esc(text)}</s
 const modeOpts = v => MODES.map(m => `<option${m === v ? ' selected' : ''}>${m}</option>`).join('');
 function sel(id, value) { const e = $(id); e.innerHTML = modeOpts(value); e.className = 'm-' + value; }
 function fmtSize(b) { if (b < 1048576) return Math.round(b / 1024) + ' KB'; if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB'; return (b / 1073741824).toFixed(2) + ' GB'; }
-const fmtBytes = b => b < 1024 ? b + ' B' : fmtSize(b);
 
 /* history rows, shared by the home history and the calls page */
 function outRow(r) {
   const long = r.cmdline && r.cmdline.length > 140;
-  return `<tr class="out"><td colspan="6"><div class="panes">${long ? `<div><div class="pane-l">command</div><pre>${esc(r.cmdline)}</pre></div>` : ''}${r.stdin_text ? `<div><div class="pane-l">stdin</div><pre>${esc(r.stdin_text)}</pre></div>` : ''}<div><div class="pane-l">output${r.output_truncated ? ' (truncated)' : ''}${r.evicted ? ' (evicted)' : ''}</div><pre>${esc(r.output_text || '(empty)')}</pre></div></div></td></tr>`;
+  return `<tr class="out"><td colspan="6"><div class="panes">${long ? `<div><div class="pane-l">command</div><pre>${esc(r.cmdline)}</pre></div>` : ''}${(r.agent_text || []).map(x => `<div><div class="pane-l">agent text: ${esc(x.label)}</div><pre>${esc(x.text)}</pre></div>`).join('')}<div><div class="pane-l">output${r.output_truncated ? ' (truncated)' : ''}${r.evicted ? ' (evicted)' : ''}</div><pre>${esc(r.output_text || '(empty)')}</pre></div></div></td></tr>`;
 }
 function statusSub(r) {
   const parts = [];
@@ -128,20 +127,38 @@ function renderHeader() {
 
 /* home page */
 function pendingHtml(r, s) {
-  const self = !s.allow_self_approval && r.self, open = stdinCache.get(r.id);
+  const self = !s.allow_self_approval && r.self;
   return `<article class="card attn req" id="req-${r.id}">
     <div class="req-h"><span class="rid">#${r.id}</span><span class="op">${esc(r.op)}</span><span class="arrow">→</span><span class="repo">${esc(r.repo || 'unscoped')}</span>${r.detail ? `<code>${esc(r.detail)}</code>` : ''}<span class="age" title="${fullTime(r.created_at)}" data-ts="${r.created_at}">${ago(r.created_at)}</span></div>
+    <div class="facts">${factsHtml(r)}</div>
     <pre>${esc(r.cmdline)}</pre>
-    <div class="facts">${r.reason ? `<span><em>reason</em>${esc(r.reason)}</span>` : ''}<span><em>from</em>${esc(r.host || '?')} (${esc(r.source)})</span>${r.stdin_len ? `<span><em>stdin</em>${fmtBytes(r.stdin_len)}</span>` : ''}${r.hints && r.hints.branch ? `<span><em>branch</em><code>${esc(r.hints.branch)}</code></span>` : ''}</div>
-    ${r.stdin_len ? `<details${open && open.open ? ' open' : ''}><summary>show stdin</summary><pre data-stdin="${r.id}">${open && open.text != null ? esc(open.text) : 'loading…'}</pre></details>` : ''}
+    ${agentHtml(r)}
     <div class="actions">
-      <button class="ok" data-act="approve" data-id="${r.id}"${self ? ' disabled title="requested from this tailnet node"' : ''}>✓ approve</button>
+      <button class="ok" data-act="approve" data-id="${r.id}" data-digest="${esc(r.digest || '')}"${self ? ' disabled title="requested from this tailnet node"' : ''}>✓ approve</button>
       <span class="sp"></span>
       <input class="reason" data-reason="${r.id}" placeholder="deny reason (optional)" maxlength="200" aria-label="deny reason">
       <button class="danger" data-act="deny" data-id="${r.id}">✕ deny</button>
     </div>
     ${self ? '<p class="note">Requested from this tailnet node; self-approval is off, approve it from Telegram.</p>' : ''}
   </article>`;
+}
+/* gate-derived facts first, the agent's own words after, marked as unchecked */
+function factsHtml(r) {
+  const f = r.facts || {}, out = [];
+  out.push(`<span><em>worker</em>${esc((r.caller || '?').replace(/^worker:/, ''))}</span>`);
+  if (f.pr) out.push(`<span><em>pr</em>#${f.pr} ${esc(f.head || '')} → ${esc(f.base || '')}</span>`);
+  else if (f.head) out.push(`<span><em>branch</em>${esc(f.head)} → ${esc(f.base || '')}</span>`);
+  if (f.head_sha) out.push(`<span><em>head</em><code>${esc(String(f.head_sha).slice(0, 12))}</code></span>`);
+  if (f.changed_files != null) out.push(`<span><em>diff</em>${f.changed_files} files +${f.additions} −${f.deletions}</span>`);
+  if (r.reason) out.push(`<span><em>policy</em>${esc(r.reason)}</span>`);
+  if (r.digest) out.push(`<span><em>digest</em><code>${esc(r.digest.slice(0, 16))}</code></span>`);
+  if (r.expires_at) out.push(`<span><em>expires</em><span data-ts="${r.expires_at}">${ago(r.expires_at)}</span></span>`);
+  return out.join('');
+}
+function agentHtml(r) {
+  const t = r.agent_text || [];
+  if (!t.length) return '';
+  return `<details class="agent"><summary>agent text (not checked by the gate)</summary>${t.map(x => `<div class="pane-l">${esc(x.label)}</div><pre>${esc(x.text)}</pre>`).join('')}</details>`;
 }
 function callerHtml(c) {
   return `<div class="card caller${c.status === 'pending' ? ' attn' : ''}">
@@ -168,16 +185,8 @@ function render() {
     lastPendKey = pendKey;
     const reasons = new Map($$('[data-reason]').map(i => [i.dataset.reason, i.value]));
     const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.reason : undefined;
-    $$('[data-stdin]').forEach(pre => { const c = stdinCache.get(+pre.dataset.stdin); if (c) c.open = pre.closest('details').open; });
     $('#pending').innerHTML = s.pending.length ? s.pending.map(r => pendingHtml(r, s)).join('') : '<p class="empty">nothing waiting</p>';
     $$('[data-reason]').forEach(i => { if (reasons.has(i.dataset.reason)) i.value = reasons.get(i.dataset.reason); if (i.dataset.reason === focused) i.focus(); });
-    $$('[data-stdin]').forEach(pre => pre.closest('details').addEventListener('toggle', async ev => {
-      const id = +pre.dataset.stdin, c = stdinCache.get(id) || {}; c.open = ev.target.open; stdinCache.set(id, c);
-      if (ev.target.open && c.text == null) {
-        try { const j = await api('/api/request/' + id); c.text = j.request.stdin_text; pre.textContent = c.text; }
-        catch (e) { pre.textContent = 'could not load: ' + e.message; }
-      }
-    }));
   }
 
   $('#clients-count').textContent = waiting.length ? `${waiting.length} waiting` : '';
@@ -340,7 +349,7 @@ document.addEventListener('click', ev => {
     if (b.dataset.cact) { const r = await api('/api/client', {node: b.dataset.node, action: b.dataset.cact}); toast(r.msg || 'done'); refresh(); }
     else if (b.dataset.act) {
       const inp = $(`[data-reason="${b.dataset.id}"]`);
-      const r = await api('/api/' + b.dataset.act, {id: +b.dataset.id, reason: b.dataset.act === 'deny' && inp ? inp.value.trim() : ''});
+      const r = await api('/api/' + b.dataset.act, {id: +b.dataset.id, digest: b.dataset.digest || '', reason: b.dataset.act === 'deny' && inp ? inp.value.trim() : ''});
       toast(r.msg || 'done'); refresh();
     }
     else if (b.dataset.show) {

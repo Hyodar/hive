@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import shlex
+import shutil
+import subprocess
 
 from clikit import CALLER_KEY, HOST_KEY, ROOT
 
@@ -108,3 +110,77 @@ def test_gh_shim_sends_argv_and_hints(cli):
     msg = decode(cli.calls()[-1])
     assert msg["type"] == "gh" and msg["argv"] == ["pr", "view", "5", "--json", "title"]
     assert "hive-gate" in cli.calls()[-1]["argv"]
+
+
+def test_worker_suspend_contains_on_the_gate_first_then_the_worker(cli):
+    use_gate(cli)
+    cli.add_worker("alpha")
+    cli.run("worker", "suspend", "alpha")
+    gate_call, worker_call = cli.calls()[1:]
+    assert remote(gate_call) == ["ghgatectl", "suspend", "alpha"]
+    assert worker_call["argv"][-2:] == ["worker@alpha", "sudo hive-egress suspend"]
+    assert json.loads((cli.hive_dir / "workers.json").read_text())["workers"]["alpha"]["state"] == "suspended"
+    cli.run("worker", "resume", "alpha")
+    assert remote(cli.calls()[-2]) == ["ghgatectl", "resume", "alpha"]
+    assert json.loads((cli.hive_dir / "workers.json").read_text())["workers"]["alpha"]["state"] == "active"
+
+
+def test_worker_egress_pushes_the_manager_allowlist(cli):
+    cli.add_worker("alpha")
+    cli.run("worker", "egress", "alpha")
+    push, apply = cli.calls()
+    assert "registry.npmjs.org" in push["stdin"] and "install -m 644 /dev/stdin /etc/hive/egress-allow.txt" in push["argv"][-1]
+    assert apply["argv"][-1] == "sudo hive-egress apply"
+    assert (cli.hive_dir / "egress-allow.txt").exists()
+
+
+def test_gate_reconcile_and_retry(cli):
+    use_gate(cli)
+    cli.run("gate", "reconcile", "7", "done", "comment is there")
+    cli.run("gate", "retry", "8")
+    assert remote(cli.calls()[-2]) == ["ghgatectl", "reconcile", "7", "done", "comment is there"]
+    assert remote(cli.calls()[-1]) == ["ghgatectl", "retry", "8"]
+
+
+def test_gh_shim_sends_a_request_id_and_the_files_it_names(cli):
+    exe = os.path.join(ROOT, "gate/gh-wrapper.sh")
+    (cli.tmp / "notes.md").write_text("# release notes\n")
+    cli.run("release", "create", "v1", "--notes-file", "notes.md", exe=exe)
+    call = cli.calls()[-1]
+    msg = decode(call)
+    assert len(msg["request_id"]) == 36 and msg["bundle"] and msg["stdin"]
+    bundle = json.loads(call["stdin"])
+    assert base64.b64decode(bundle["files"]["notes.md"]) == b"# release notes\n" and bundle["stdin"] is None
+    assert "-n" not in call["argv"]
+
+
+def test_gh_shim_bundles_stdin_and_replays_it_on_retry(cli):
+    exe = os.path.join(ROOT, "gate/gh-wrapper.sh")
+    cli.env["FAKE_SSH_EXIT"] = "255"
+    r = cli.run("pr", "comment", "5", "--body-file", "-", exe=exe, input="from stdin", check=False)
+    assert r.returncode == 255 and len(cli.calls()) == 3
+    for call in cli.calls():
+        assert base64.b64decode(json.loads(call["stdin"])["stdin"]) == b"from stdin"
+
+
+def test_gh_shim_retries_a_dropped_connection_with_the_same_request_id(cli):
+    exe = os.path.join(ROOT, "gate/gh-wrapper.sh")
+    cli.env["FAKE_SSH_EXIT"] = "255"
+    cli.env["GHGATE_REQUEST_ID"] = "fixed-id-0001"
+    r = cli.run("issue", "list", exe=exe, check=False)
+    assert r.returncode == 255 and "fixed-id-0001" in r.stderr
+    ids = {decode(c)["request_id"] for c in cli.calls()}
+    assert len(cli.calls()) == 3 and ids == {"fixed-id-0001"}
+
+
+def test_egress_ruleset_lists_the_allowlist(tmp_path):
+    allow = tmp_path / "allow.txt"
+    allow.write_text("# comment\n10.1.2.0/24\n2001:db8::1\n192.0.2.7\nnot valid!\n")
+    r = subprocess.run([os.path.join(ROOT, "tools/egress/hive-egress"), "print"], env={**os.environ, "HIVE_EGRESS_ALLOW": str(allow)},
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert "elements = { 10.1.2.0/24,192.0.2.7 }" in r.stdout and "elements = { 2001:db8::1 }" in r.stdout
+    assert "policy drop" in r.stdout and "skipping unreadable entry" in r.stderr
+    if shutil.which("nft"):
+        chk = subprocess.run(["nft", "-c", "-f", "-"], input=r.stdout, capture_output=True, text=True)
+        assert "syntax error" not in chk.stderr, chk.stderr
