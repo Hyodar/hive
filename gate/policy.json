@@ -1,0 +1,61 @@
+{
+  "always_approve": [
+    "api DELETE",
+    "api PUT",
+    "cache delete",
+    "issue delete",
+    "label delete",
+    "pr merge",
+    "release delete",
+    "release delete-asset",
+    "repo archive",
+    "repo deploy-key add",
+    "repo deploy-key delete",
+    "repo edit",
+    "repo rename",
+    "repo unarchive",
+    "run delete",
+    "secret delete",
+    "secret set",
+    "variable delete",
+    "variable set",
+    "workflow disable"
+  ],
+  "always_deny": [
+    "repo delete"
+  ],
+  "default": {
+    "reads": "auto",
+    "writes": "approve"
+  },
+  "repos": {
+    "example-org/frontend": {
+      "reads": "auto",
+      "writes": "approve"
+    },
+    "example-org/prototype": {
+      "reads": "auto",
+      "writes": "approve"
+    },
+    "example-org/backend": {
+      "reads": "auto",
+      "writes": "approve"
+    },
+    "Hyodar/band-racoon": {
+      "reads": "auto",
+      "writes": "approve"
+    },
+    "Hyodar/tundra": {
+      "reads": "auto",
+      "writes": "approve"
+    },
+    "giuliastro/harness-remote": {
+      "reads": "auto",
+      "writes": "approve"
+    }
+  },
+  "unscoped": {
+    "reads": "auto",
+    "writes": "approve"
+  }
+}

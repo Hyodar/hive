@@ -1,0 +1,14 @@
+{
+  "ui_port": 8484,
+  "ui_bind": "tailscale",
+  "approval_timeout_s": 1800,
+  "allow_self_approval": false,
+  "ui_allowed_ips": [],
+  "telegram": {
+    "bot_token": "",
+    "chat_id": "",
+    "actions": true,
+    "approver_ids": [],
+    "mute": []
+  }
+}

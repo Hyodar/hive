@@ -1,0 +1,4 @@
+#!/bin/sh
+# Login shell of the ghclient account. sshd runs the forced command as `$SHELL -c <cmd>`;
+# whatever it is asked to run, only the relay runs. No arguments are looked at.
+exec /usr/local/lib/ghgate/ghgate_client.py

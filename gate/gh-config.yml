@@ -1,0 +1,7 @@
+version: 1
+git_protocol: https
+editor:
+prompt: disabled
+pager: cat
+aliases:
+browser:

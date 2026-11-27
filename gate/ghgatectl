@@ -1,0 +1,190 @@
+#!/usr/bin/python3 -I
+"""ghgatectl: operator CLI for ghgated (talks to /run/ghgate/admin.sock)."""
+import getpass
+import json
+import os
+import socket
+import struct
+import sys
+import time
+
+ADMIN_SOCK = "/run/ghgate/admin.sock"
+CONFIG = "/etc/ghgate/config.json"
+sys.path.insert(0, "/usr/local/lib/ghgate")
+
+USAGE = """usage: ghgatectl <command>
+  status                         gateway state, pending requests
+  pending                        list pending requests
+  approve <id> | deny <id> [why] | cancel <id>
+  pause [reason] | resume
+  history [n]                    recent requests
+  search <text> [status]         requests matching text (id, command, repo, op, reason, who, host), newest first
+  show <id>                      one request with its stored output
+  policy                         print policy json
+  policy edit                    edit policy.json in $EDITOR, validate, apply
+  policy set-repo <owner/repo> <reads> <writes>   modes: auto|approve|deny
+  policy rm-repo <owner/repo>
+  passwd                         set the web UI password (asks twice); first access can also set it with the setup code
+  passwd --clear                 drop the password: the UI goes back to first-access setup (new code sent to Telegram)
+  clients                        tailnet nodes that called the gh relay and whether they are allowed
+  allow-client <node> | deny-client <node>   answer a waiting node (its held call then runs or fails)
+  forget-client <node>           drop the record; the node is asked about again on its next call
+  reload                         re-read /etc/ghgate/config.json"""
+
+
+def call(op, **kw):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(ADMIN_SOCK)
+    except OSError as e:
+        sys.exit(f"ghgated not reachable: {e} (are you root, or in group ghgate?)")
+    body = json.dumps({"op": op, "by": f"ctl:{os.environ.get('SUDO_USER') or getpass.getuser()}", **kw}).encode()
+    s.sendall(struct.pack("!I", len(body)) + body)
+
+    def readn(k):
+        buf = b""
+        while len(buf) < k:
+            chunk = s.recv(k - len(buf))
+            if not chunk:
+                sys.exit("ghgated closed the connection before answering")
+            buf += chunk
+        return buf
+    (n,) = struct.unpack("!I", readn(4))
+    res = json.loads(readn(n))
+    if "error" in res:
+        sys.exit(f"error: {res['error']}")
+    return res
+
+
+def fmt_rows(rows):
+    for r in rows:
+        ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
+        ec = "" if r.get("exit_code") is None else f" exit={r['exit_code']}"
+        print(f"#{r['id']:<5} {ts} {r['status']:<9} {r['decision'] or '':<9}{ec:<8} {r['repo'] or '-':<32} {r['cmdline'][:110]}")
+
+
+def fmt_clients_short(clients):
+    return " ".join(f"{c.get('name') or c.get('host') or c['node']}={c['status']}" for c in clients) or "-"
+
+
+def fmt_clients(clients):
+    if not clients:
+        print("no node has called yet")
+    for c in clients:
+        seen = time.strftime("%m-%d %H:%M", time.localtime(c.get("last_seen") or c.get("first_seen") or 0))
+        who = f" by {c['decided_by']}" if c.get("decided_by") else ""
+        print(f"{c['status']:<8}{who:<22} {c.get('name') or c.get('host') or '?':<20} {c['node']:<28} {', '.join(c.get('ips') or []):<42} last {seen}")
+
+
+def main(argv):
+    if not argv:
+        print(USAGE)
+        return 64
+    cmd, args = argv[0], argv[1:]
+    if cmd == "status":
+        r = call("status")
+        print(f"gateway: {'PAUSED' if r['paused'] else 'active'}" + (f" ({r['paused_info']})" if r["paused"] else ""))
+        print(f"account: {r['account']}\nui: {' '.join(r['ui'])}\ncallers: {fmt_clients_short(r.get('clients', []))}")
+        print(f"db: {r.get('db_bytes', 0) / 1048576:.1f} MB on disk, cap {r.get('db_cap_mb', 0):.0f} MB (oldest stored outputs are evicted first)\npending: {len(r['pending'])}")
+        fmt_rows(r["pending"])
+    elif cmd == "pending":
+        fmt_rows(call("pending")["pending"])
+    elif cmd in ("approve", "deny", "cancel"):
+        r = call(cmd, id=int(args[0]), reason=" ".join(args[1:]))
+        print(r["msg"])
+        return 0 if r["ok"] else 1
+    elif cmd == "pause":
+        call("pause", reason=" ".join(args))
+        print("paused")
+    elif cmd == "resume":
+        call("resume")
+        print("resumed")
+    elif cmd == "search" and args:
+        r = call("calls", q=args[0], status=args[1] if len(args) > 1 else "", limit=100)
+        fmt_rows(reversed(r["rows"]))
+        print(f"{len(r['rows'])} of {r['total']} matching")
+    elif cmd == "history":
+        fmt_rows(reversed(call("history", n=int(args[0]) if args else 30)["rows"]))
+    elif cmd == "show":
+        r = call("show", id=int(args[0]))["request"]
+        for k in ("id", "status", "decision", "decided_by", "reason", "op", "kind", "repo", "detail", "source", "host", "exit_code"):
+            print(f"{k:12} {r.get(k)}")
+        print("argv        ", json.loads(r["exec_argv"] or r["argv"]))
+        if r.get("stdin_text"):
+            print("--- stdin ---\n" + r["stdin_text"])
+        print("--- output ---\n" + (r.get("output_text") or ""))
+    elif cmd == "policy":
+        if not args:
+            print(json.dumps(call("policy")["policy"], indent=2, sort_keys=True))
+        elif args[0] == "edit":
+            import subprocess
+            import tempfile
+            pol = call("policy")["policy"]
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(pol, f, indent=2, sort_keys=True)
+                path = f.name
+            if subprocess.call([os.environ.get("EDITOR", "nano"), path]) != 0:
+                os.unlink(path)
+                sys.exit("editor exited with an error; policy unchanged")
+            with open(path) as f:
+                new = json.load(f)
+            os.unlink(path)
+            call("set_policy", policy=new)
+            print("policy applied")
+        elif args[0] == "set-repo" and len(args) == 4:
+            call("set_repo", repo=args[1], reads=args[2], writes=args[3])
+            print("ok")
+        elif args[0] == "rm-repo" and len(args) == 2:
+            call("set_repo", repo=args[1], remove=True)
+            print("ok")
+        else:
+            print(USAGE)
+            return 64
+    elif cmd == "passwd":
+        if args[:1] == ["--clear"]:
+            r = call("clear_password")
+            print("UI password cleared; first access sets a new one with setup code " + str(r.get("setup_code")))
+        else:
+            import ghgated
+            p1 = getpass.getpass("new UI password: ")
+            p2 = getpass.getpass("again: ")
+            if p1 != p2 or len(p1) < 8:
+                sys.exit("passwords differ or shorter than 8 characters")
+            call("set_password", hash=ghgated.hash_password(p1))
+            print("UI password set")
+        # daemons before 2026-11-07 kept the hash in config.json, which now only shadows the db value
+        try:
+            with open(CONFIG) as f:
+                cfg = json.load(f)
+        except OSError:
+            cfg = {}
+        if "ui_password_hash" in cfg:
+            if os.geteuid() != 0:
+                print("note: a legacy ui_password_hash is still in /etc/ghgate/config.json; remove it as root")
+            else:
+                cfg.pop("ui_password_hash")
+                tmp = CONFIG + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(cfg, f, indent=2)
+                os.chmod(tmp, 0o640)
+                import grp
+                os.chown(tmp, 0, grp.getgrnam("ghgate").gr_gid)
+                os.replace(tmp, CONFIG)
+                print("removed the legacy ui_password_hash from config.json")
+    elif cmd == "clients":
+        fmt_clients(call("clients")["clients"])
+    elif cmd in ("allow-client", "deny-client", "forget-client") and len(args) == 1:
+        r = call(cmd.replace("-", "_"), node=args[0])
+        print(r["msg"])
+        return 0 if r["ok"] else 1
+    elif cmd == "reload":
+        call("reload")
+        print("reloaded")
+    else:
+        print(USAGE)
+        return 64
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
