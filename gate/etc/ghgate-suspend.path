@@ -1,0 +1,8 @@
+[Unit]
+Description=ghgate: apply worker suspensions to the firewall
+
+[Path]
+PathChanged=/var/lib/ghgate/suspended.json
+
+[Install]
+WantedBy=multi-user.target

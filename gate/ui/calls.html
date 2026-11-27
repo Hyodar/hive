@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>All calls · ghgate</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body data-page="calls">
+<main id="main" class="wrap hidden">
+  <section class="sec">
+    <div class="sec-h"><h2>All calls</h2><span id="calls-count" class="count"></span><span class="end"><button id="calls-refresh" class="sq lab" title="refresh" aria-label="refresh"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a5.8 5.8 0 1 0 5.6 7.3l-1.6-.4A4.2 4.2 0 1 1 10.9 5H9v1.6h4.6V2H12v1.8A5.8 5.8 0 0 0 8 2.2z"/></svg><span class="lbl">refresh</span></button></span></div>
+    <form id="calls-form" class="controls" role="search">
+      <input id="f-q" class="q" type="search" placeholder="search #id, command, repo, op, host…  ( / )" spellcheck="false" autocapitalize="off" aria-label="search">
+      <select id="f-status" aria-label="status"></select>
+      <input id="f-repo" class="repo-f" placeholder="owner/repo" spellcheck="false" autocapitalize="off" aria-label="repo">
+    </form>
+    <div class="pager top" data-pager></div>
+    <div class="tbl"><table id="calls" class="rows"><thead><tr><th class="c-id">#</th><th class="c-when">when</th><th class="c-status">status</th><th class="c-repo">repo</th><th class="c-cmd">command</th><th class="c-act"></th></tr></thead><tbody></tbody></table></div>
+    <div class="pager bottom" data-pager></div>
+  </section>
+</main>
+<script src="/ui.js"></script>
+</body>
+</html>

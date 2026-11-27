@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>ghgate</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body data-page="home">
+<main id="main" class="wrap hidden">
+  <section class="sec">
+    <div class="sec-h"><h2 id="inbox-h">Inbox</h2><span id="pending-count" class="count"></span></div>
+    <p class="lede">Waiting and unknown-outcome requests, and denials and expiries of the last three days, by worker. Facts come from the gate; agent text is the agent's own.</p>
+    <div id="pending" class="list"></div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2 id="clients">Callers</h2><span id="clients-count" class="count"></span></div>
+    <p class="lede">Worker keys that relay gh through the gate. A new caller's first call is held until it is allowed here or in Telegram. The nodes callers connect from never operate this UI.</p>
+    <div id="clients-list" class="list"></div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2 id="policy-h">Policy</h2><span class="end"><span id="pol-dirty" class="count warn hidden">unsaved</span></span></div>
+    <div class="card" id="policy">
+      <div class="modes">
+        <div class="mrow"><span>Unlisted repos<small>any repo not in the table below</small></span>
+          <label>reads <select id="def-reads"></select></label><label>writes <select id="def-writes"></select></label></div>
+        <div class="mrow"><span>No repo<small>user, org and search calls</small></span>
+          <label>reads <select id="uns-reads"></select></label><label>writes <select id="uns-writes"></select></label></div>
+      </div>
+      <h3>Repositories</h3>
+      <div class="tbl repotbl"><table id="repos" class="mini"><thead><tr><th>repo</th><th>reads</th><th>writes</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="addrow"><input id="new-repo" placeholder="owner/repo" spellcheck="false" autocapitalize="off"><button id="add-repo">add repo</button></div>
+      <div class="two">
+        <label class="field">always approve (ops)<input id="always-approve" spellcheck="false" autocapitalize="off"></label>
+        <label class="field">always deny (ops)<input id="always-deny" spellcheck="false" autocapitalize="off"></label>
+      </div>
+      <div class="savebar">
+        <button id="save-policy" class="primary">save policy</button>
+        <button id="pol-revert" class="ghost hidden">discard</button>
+        <span class="help">reads = list/view/diff/checks/api GET · writes = everything else · ops look like <code>pr merge</code>, <code>api DELETE</code></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h"><h2 id="history-h">History</h2><span class="count">latest 20</span><span class="end"><a href="/calls">all calls →</a></span></div>
+    <div class="tbl"><table id="history" class="rows"><thead><tr><th class="c-id">#</th><th class="c-when">when</th><th class="c-status">status</th><th class="c-repo">repo</th><th class="c-cmd">command</th><th class="c-act"></th></tr></thead><tbody></tbody></table></div>
+  </section>
+</main>
+<script src="/ui.js"></script>
+</body>
+</html>

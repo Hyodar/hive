@@ -1,0 +1,21 @@
+# hive worker egress allowlist: hostnames, IPv4/IPv6 addresses or CIDRs, one per line.
+# The tailnet (the gate included), tailscaled, DNS and time sync are always allowed.
+# Edit ~/.hive/egress-allow.txt on the manager, then: hive worker egress <name>
+
+# model providers
+api.anthropic.com
+claude.ai
+console.anthropic.com
+statsig.anthropic.com
+api.openai.com
+auth.openai.com
+chatgpt.com
+ampcode.com
+
+# package mirrors
+archive.ubuntu.com
+security.ubuntu.com
+ports.ubuntu.com
+registry.npmjs.org
+pypi.org
+files.pythonhosted.org

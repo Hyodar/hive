@@ -1,0 +1,20 @@
+{
+  "default": {"reads": "deny", "writes": "deny"},
+  "unscoped": {"reads": "approve", "writes": "approve"},
+  "repos": {},
+  "workers": {},
+  "rules": [],
+  "always_approve": [],
+  "always_deny": [],
+  "api_shapes": {
+    "rest": [
+      {"method": "GET", "path": "repos/{owner}/{repo}/pulls/{number}/comments"},
+      {"method": "GET", "path": "repos/{owner}/{repo}/pulls/{number}/reviews"},
+      {"method": "GET", "path": "repos/{owner}/{repo}/pulls/{number}/files"},
+      {"method": "GET", "path": "repos/{owner}/{repo}/issues/{number}/comments"},
+      {"method": "GET", "path": "repos/{owner}/{repo}/commits/{sha}/check-runs"},
+      {"method": "GET", "path": "repos/{owner}/{repo}/actions/runs/{number}/jobs"}
+    ],
+    "graphql": {}
+  }
+}

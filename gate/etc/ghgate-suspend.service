@@ -1,0 +1,7 @@
+[Unit]
+Description=ghgate: load suspended workers' addresses into nftables
+After=nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ghgatectl nft-sync --from-file
